@@ -253,7 +253,7 @@ priv fn refresh_results(mut s: SpotlightState) {
 
 priv fn build_spotlight_tray_menu(s: SpotlightState) -> Vec<TrayMenuItem> {
     [
-        TrayMenuItem.item(1u32, "Spotlight (${s.hotkey_label})")
+        TrayMenuItem.item(1u32, "BloodLight (${s.hotkey_label})")
         TrayMenuItem.item(4u32, "Clipboard History (Alt+Shift+V)")
         TrayMenuItem.item(2u32, "Rebuild App Index")
         TrayMenuItem.sep()
@@ -724,7 +724,7 @@ pub fn prepare_spotlight(mut state: SpotlightState) needs { Launcher, Chrome, Tr
 
     let rgba = make_app_icon_rgba(32u32, state.accent_rgb)
     let tray_ok = try {
-        Tray.set_icon(rgba, 32u32, 32u32, "Spotlight (${state.hotkey_label})")?
+        Tray.set_icon(rgba, 32u32, 32u32, "BloodLight (${state.hotkey_label})")?
         Tray.set_menu(build_spotlight_tray_menu(state)) catch {
             TrayError { message, .. } => state.status = message
         }

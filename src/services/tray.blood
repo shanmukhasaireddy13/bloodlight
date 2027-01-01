@@ -66,7 +66,8 @@ pub fn encode_tray_menu(items: [TrayMenuItem]) -> str {
     out
 }
 
-/// Generates a crisp Fluent-style square RGBA8 icon (rounded cobalt-cyan badge with glowing ring).
+/// Generates the crisp BloodLight logo as RGBA8: graphite squircle, white lens ring,
+/// accent beam handle, and accent focal core.
 pub fn make_app_icon_rgba(size: u32, accent_rgb: u32) -> Vec<u8> {
     let dim = size.to_u64()
     let out = Vec.with_capacity<u8>(dim * dim * 4)
@@ -74,13 +75,28 @@ pub fn make_app_icon_rgba(size: u32, accent_rgb: u32) -> Vec<u8> {
     let ag = ((accent_rgb >> 8) & 255u32).to_f32()
     let ab = (accent_rgb & 255u32).to_f32()
     let half = size.to_f32() * 0.5
-    let pad = size.to_f32() * 0.08
+    let pad = size.to_f32() * 0.04
     let corner = size.to_f32() * 0.24
     let max_d = half - pad
+    let inv_s = 1.0 / size.to_f32()
+
+    // Normalized coordinates matching assets/bloodlight-logo.svg (64x64 viewBox).
+    let cx: f32 = 28.0 / 64.0
+    let cy: f32 = 28.0 / 64.0
+    let ring_r: f32 = 12.5 / 64.0
+    let ring_hw: f32 = 2.15 / 64.0
+    let dot_r: f32 = 4.25 / 64.0
+    let h0: f32 = 37.2 / 64.0
+    let h1: f32 = 47.0 / 64.0
+    let hlen: f32 = h1 - h0
+    let handle_hw: f32 = 2.35 / 64.0
+    let aa: f32 = inv_s * 1.1
 
     for y in 0..dim {
+        let ny = (y.to_f32() + 0.5) * inv_s
         let fy = y.to_f32() + 0.5 - half
         for x in 0..dim {
+            let nx = (x.to_f32() + 0.5) * inv_s
             let fx = x.to_f32() + 0.5 - half
             let ax = if fx < 0.0 { 0.0 - fx } else { fx }
             let ay = if fy < 0.0 { 0.0 - fy } else { fy }
@@ -99,28 +115,59 @@ pub fn make_app_icon_rgba(size: u32, accent_rgb: u32) -> Vec<u8> {
                 out.push(0u8)
                 out.push(0u8)
             } else {
-                // Dark Fluent tile with accent ring in the middle.
-                let r_dist = (fx * fx + fy * fy).sqrt() / half
-                let is_ring = r_dist > 0.34 && r_dist < 0.58
-                let is_dot = r_dist < 0.19
                 let cov = if sdf < -0.5 { 1.0 } else { (0.7 - sdf) / 1.2 }
                 let alpha = (cov * 255.0).to_u8()
-                if is_ring || is_dot {
-                    out.push(ar.to_u8())
-                    out.push(ag.to_u8())
-                    out.push(ab.to_u8())
-                    out.push(alpha)
-                } else {
-                    // Subtle vertical gradient slate base.
-                    let t = y.to_f32() / size.to_f32()
-                    let br = (28.0 + t * 14.0).to_u8()
-                    let bg = (34.0 + t * 14.0).to_u8()
-                    let bb = (48.0 + t * 18.0).to_u8()
-                    out.push(br)
-                    out.push(bg)
-                    out.push(bb)
-                    out.push(alpha)
+
+                // Graphite squircle base (#18181B) with subtle top-rim hairline.
+                let br: f32 = 24.0
+                let bg: f32 = 24.0
+                let bb: f32 = 27.0
+                if sdf > -1.8 {
+                    br = br + 24.0
+                    bg = bg + 24.0
+                    bb = bb + 26.0
                 }
+
+                // White magnifying lens ring.
+                let dx = nx - cx
+                let dy = ny - cy
+                let dist = (dx * dx + dy * dy).sqrt()
+                let ring_d = (dist - ring_r).abs() - ring_hw
+                if ring_d < aa {
+                    let k = if ring_d < 0.0 { 1.0 } else { 1.0 - (ring_d / aa) }
+                    br = br + (245.0 - br) * k
+                    bg = bg + (245.0 - bg) * k
+                    bb = bb + (247.0 - bb) * k
+                }
+
+                // Diagonal accent handle ray from (h0, h0) to (h1, h1).
+                let px = nx - h0
+                let py = ny - h0
+                let t = ((px + py) * 0.5) / hlen
+                let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+                let hx = px - tc * hlen
+                let hy = py - tc * hlen
+                let hd = (hx * hx + hy * hy).sqrt() - handle_hw
+                if hd < aa {
+                    let k = if hd < 0.0 { 1.0 } else { 1.0 - (hd / aa) }
+                    br = br + (ar - br) * k
+                    bg = bg + (ag - bg) * k
+                    bb = bb + (ab - bb) * k
+                }
+
+                // Accent focal core dot.
+                let dd = dist - dot_r
+                if dd < aa {
+                    let k = if dd < 0.0 { 1.0 } else { 1.0 - (dd / aa) }
+                    br = br + (ar - br) * k
+                    bg = bg + (ag - bg) * k
+                    bb = bb + (ab - bb) * k
+                }
+
+                out.push(br.to_u8())
+                out.push(bg.to_u8())
+                out.push(bb.to_u8())
+                out.push(alpha)
             }
         }
     }

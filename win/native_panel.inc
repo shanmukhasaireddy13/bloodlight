@@ -174,6 +174,10 @@ uint64_t blood_winui_panel_read(uint8_t *out, size_t cap) {
 }
 
 int32_t blood_winui_panel_focus(void) {
+    if (panel.window && g_tray.icon && !SendMessageW(panel.window, WM_GETICON, ICON_SMALL, 0)) {
+        SendMessageW(panel.window, WM_SETICON, ICON_SMALL, (LPARAM)g_tray.icon);
+        SendMessageW(panel.window, WM_SETICON, ICON_BIG, (LPARAM)g_tray.icon);
+    }
     if (IsWindowVisible(panel.window)) SetFocus(panel.edit);
     return 0;
 }
