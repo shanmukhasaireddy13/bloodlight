@@ -1,0 +1,1025 @@
+﻿/// macOS Spotlight for Windows — zero-slop, real full-color app icons, zero-CPU hover cursors,
+/// instant `Alt+Space` global hotkey (`WM_HOTKEY`), single-bar collapse, and memory trimming.
+namespace bloodlight
+
+priv const SPOTLIGHT_W: f32 = 680.0
+priv const SPOTLIGHT_BAR_H: i32 = 60i32
+priv const SPOTLIGHT_LIST_TOP: i32 = 69i32
+priv const SPOTLIGHT_ROW_H: i32 = 44i32
+priv const SPOTLIGHT_MAX_RESULTS: u64 = 8u64
+priv const HOTKEY_TOGGLE_ID: u32 = 1u32
+priv const HOTKEY_CLIP_ID: u32 = 2u32
+priv const ICON_PX: u32 = 48u32
+
+// Authentic Segoe Fluent Icons (built into Windows 11; falls back to Segoe MDL2 Assets on Win10).
+priv fn glyph_search() -> str { "\u{E721}" }
+priv fn glyph_clipboard() -> str { "\u{E77F}" }
+priv fn glyph_calc() -> str { "\u{E8EF}" }
+priv fn glyph_web() -> str { "\u{E774}" }
+priv fn glyph_app_fallback() -> str { "\u{E71D}" }
+priv fn glyph_file_fallback() -> str { "\u{E8A5}" }
+
+priv fn action_glyph(action_id: u32) -> str {
+    match action_id {
+        1u32 => "\u{E72E}"   // Lock
+        2u32 => "\u{E74D}"   // Recycle Bin
+        3u32 => "\u{E713}"   // Settings
+        4u32 => "\u{E9D9}"   // Task Manager
+        5u32 => "\u{E756}"   // Terminal
+        6u32 => "\u{E8B7}"   // File Explorer
+        100u32 => "\u{E706}" // Appearance
+        101u32 => "\u{E72C}" // Rebuild Index
+        102u32 => "\u{E77F}" // Clipboard History
+        103u32 => "\u{E77F}" // Empty clipboard placeholder
+        201u32 => "\u{E7F4}" // Display
+        202u32 => "\u{E767}" // Sound
+        203u32 => "\u{EA8F}" // Notifications
+        204u32 => "\u{E83E}" // Power & Battery
+        205u32 => "\u{EDA2}" // Storage
+        206u32 => "\u{E77F}" // Clipboard
+        207u32 => "\u{E702}" // Bluetooth
+        208u32 => "\u{E749}" // Printers
+        209u32 => "\u{E962}" // Mouse
+        210u32 => "\u{E765}" // Keyboard
+        211u32 => "\u{E701}" // Wi-Fi
+        212u32 => "\u{E968}" // Network
+        213u32 => "\u{E705}" // VPN
+        214u32 => "\u{E774}" // Proxy
+        215u32 => "\u{E771}" // Personalization
+        216u32 => "\u{E790}" // Colors
+        217u32 => "\u{E75C}" // Taskbar
+        218u32 => "\u{EE3F}" // Lock Screen
+        219u32 => "\u{E71D}" // Installed Apps
+        220u32 => "\u{E8A1}" // Default Apps
+        221u32 => "\u{E7E8}" // Startup Apps
+        222u32 => "\u{E77B}" // Accounts
+        223u32 => "\u{E8D7}" // Sign-in
+        224u32 => "\u{E823}" // Date & Time
+        225u32 => "\u{E775}" // Language
+        226u32 => "\u{E72E}" // Privacy
+        227u32 => "\u{E720}" // Microphone
+        228u32 => "\u{E722}" // Camera
+        229u32 => "\u{E83D}" // Windows Security
+        230u32 => "\u{E895}" // Windows Update
+        231u32 => "\u{E776}" // Accessibility
+        232u32 => "\u{E946}" // About
+        233u32 => "\u{E943}" // Developer Settings
+        234u32 => "\u{E943}" // Env vars
+        _ => "\u{E713}"      // Settings
+    }
+}
+
+priv fn should_skip_file_search(query: str) -> bool {
+    let q = query.trim()
+    if q.len() < 2u64 { return true }
+    let low = std.text.ascii_lower_str(q)
+    low.starts_with("g ") || low.starts_with("gh ") || low.starts_with("yt ")
+}
+
+@derive(Copy, Eq)
+pub enum SpotlightMode {
+    Search
+    Clipboard
+}
+
+pub enum SpotlightMsg {
+    SetQuery { query: str }
+    MoveSelection { delta: i32 }
+    RunIndex { idx: u64 }
+    RunSelected
+    EscapePressed
+    ToggleVisible
+    ShowPanel
+    SyncVisible
+    FocusQuery
+    OpenClipboard { direct: bool }
+    ClearClipboard
+    ExitClipboard
+    ToggleTheme
+    RebuildIndex
+    BlinkCaret
+    PollHover
+    PollTray
+    Quit
+}
+
+pub struct SpotlightState {
+    pub mode: SpotlightMode = .Search
+    pub query: str = ""
+    pub selected: u64 = 0u64
+    pub last_hover_row: i32 = -1i32
+    pub visible: bool = true
+    pub caret_on: bool = true
+    pub theme_mode: ThemeMode = .Dark
+    pub accent_rgb: u32 = 0x0A84FFu32
+    pub apps: Vec<AppEntry> = []
+    pub files: Vec<AppEntry> = []
+    pub clip_items: Vec<ClipEntry> = []
+    pub clip_opened_direct: bool = false
+    pub results: Vec<SpotlightItem> = []
+    pub status: str = ""
+    pub hotkey_label: str = "Alt+Space"
+    pub tray_enabled: bool = false
+    pub using_sample_apps: bool = false
+    pub icon_ids: Map<str, u32> = Map.new()
+    pub icon_missing: Set<str> = Set.new()
+    pub next_icon_id: u32 = 1u32
+}
+
+pub fn SpotlightState.initial() -> SpotlightState {
+    SpotlightState {
+        apps: sample_apps()
+        results: []
+        using_sample_apps: true
+    }
+}
+
+pub fn SpotlightState.theme(s: SpotlightState) -> Theme {
+    Theme.for_mode(s.theme_mode).with_accent_rgb(s.accent_rgb)
+}
+
+pub fn spotlight_target_height(s: SpotlightState) -> i32 {
+    if s.results.is_empty() {
+        return SPOTLIGHT_BAR_H
+    }
+    let rows = s.results.len().to_i32()
+    let has_calc = s.results[0].kind == .Calc
+    let extra = if has_calc { 16i32 } else { 0i32 }
+    SPOTLIGHT_LIST_TOP + rows * SPOTLIGHT_ROW_H + extra + rows * 2i32 + 12i32
+}
+
+priv fn format_clip_age(age_secs: u64) -> str {
+    if age_secs < 10u64 { return "just now" }
+    if age_secs < 60u64 { return "${age_secs}s ago" }
+    let mins = age_secs / 60u64
+    if mins < 60u64 { return "${mins}m ago" }
+    let hrs = mins / 60u64
+    "${hrs}h ago"
+}
+
+priv fn build_clipboard_results(query: str, items: [ClipEntry]) -> Vec<SpotlightItem> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<SpotlightItem> = []
+    for e in items {
+        if out.len() >= SPOTLIGHT_MAX_RESULTS { break }
+        if !q.is_empty() && !std.text.ascii_lower_str(e.preview).contains(q) { continue }
+        let unit = if e.chars == 1u64 { "char" } else { "chars" }
+        let meta = "${e.chars} $unit · ${format_clip_age(e.age_secs)}"
+        out.push(SpotlightItem {
+            kind: .Clip
+            title: e.preview.clone()
+            subtitle: meta
+            target: ""
+            action_id: e.id
+            score: 1000i32
+        })
+    }
+    if out.is_empty() {
+        let ttl = if items.is_empty() { "Clipboard history is empty" } else { "No matching clipboard items" }
+        let sub = if items.is_empty() { "Copy any text to save it automatically" } else { "Try a different search term" }
+        out.push(SpotlightItem { kind: .Action, title: ttl, subtitle: sub, target: "", action_id: 103u32, score: 0i32 })
+    }
+    out
+}
+
+priv fn refresh_results(mut s: SpotlightState) {
+    if s.mode == .Clipboard {
+        let next = build_clipboard_results(s.query, s.clip_items)
+        s.results = move next
+        if s.results.is_empty() {
+            s.selected = 0u64
+        } else if s.selected >= s.results.len() {
+            s.selected = s.results.len() - 1u64
+        }
+        return
+    }
+    if s.query.trim().is_empty() {
+        s.results = []
+        s.selected = 0u64
+        return
+    }
+    let next = build_spotlight_results(s.query, s.apps, s.files, SPOTLIGHT_MAX_RESULTS)
+    s.results = move next
+    if s.results.is_empty() {
+        s.selected = 0u64
+    } else if s.selected >= s.results.len() {
+        s.selected = s.results.len() - 1u64
+    }
+}
+
+priv fn build_spotlight_tray_menu(s: SpotlightState) -> Vec<TrayMenuItem> {
+    [
+        TrayMenuItem.item(1u32, "Spotlight (${s.hotkey_label})")
+        TrayMenuItem.item(4u32, "Clipboard History (Alt+Shift+V)")
+        TrayMenuItem.item(2u32, "Rebuild App Index")
+        TrayMenuItem.sep()
+        TrayMenuItem.checked_item(3u32, "Dark Appearance", s.theme_mode == .Dark)
+        TrayMenuItem.sep()
+        TrayMenuItem.item(9u32, "Quit")
+    ]
+}
+
+priv fn parent_folder(path: str) -> str {
+    let last_sep: i64 = -1i64
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep <= 0i64 { return "" }
+    let end = last_sep.to_u64()
+    path[0..end].clone()
+}
+
+priv fn compact_subtitle(item: SpotlightItem) -> str {
+    match item.kind {
+        .Clip => item.subtitle.clone()
+        .Calc => item.subtitle.clone()
+        .Action => item.subtitle.clone()
+        .Web => item.subtitle.clone()
+        .App => ""
+        .File => {
+            let dir = parent_folder(item.target)
+            if dir.is_empty() { return "" }
+            if dir.len() <= 44u64 { return dir }
+            let start = dir.len() - 43u64
+            let safe = dir.floor_char_boundary(start)
+            "…${dir[safe..dir.len()]}"
+        }
+    }
+}
+
+/// Lazily extracts & uploads REAL full-color Windows shell icons ONLY for visible rows.
+priv fn ensure_visible_icons(mut s: SpotlightState, host: u64) needs { Launcher, ui.WindowHost } {
+    if host == 0u64 || s.results.is_empty() { return }
+    for i in 0..s.results.len() {
+        let kind = s.results[i].kind
+        if kind != .App && kind != .File { continue }
+        let path = s.results[i].target.clone()
+        if s.icon_ids.contains(path) || s.icon_missing.contains(path) { continue }
+        let rgba = Launcher.extract_icon_rgba(path, ICON_PX) catch {
+            LaunchError { .. } => {
+                let _ = s.icon_missing.insert(move path)
+                continue
+            }
+        }
+        let expected = ICON_PX.to_u64() * ICON_PX.to_u64() * 4u64
+        if rgba.len() != expected {
+            let _ = s.icon_missing.insert(move path)
+            continue
+        }
+        let id = s.next_icon_id
+        let uploaded = ui.WindowHost.image(host, id.to_u64(), rgba, ICON_PX.to_u64(), ICON_PX.to_u64())
+        if uploaded != 0u64 {
+            s.next_icon_id += 1u32
+            s.icon_ids.insert(move path, id)
+        } else {
+            let _ = s.icon_missing.insert(move path)
+        }
+    }
+}
+
+priv fn divider(mut v: ui.View<SpotlightMsg>, t: Theme, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(t.divider))
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn draw_leading_icon(mut v: ui.View<SpotlightMsg>, t: Theme, s: SpotlightState, item: SpotlightItem, active: bool) {
+    let icon_color = if active { t.text_on_accent } else { t.text_secondary }
+    let g_st = v.style(
+        ui.Style {
+            color: .Some(icon_color)
+            font: font_icon(17.0)
+            ..ui.Style.plain()
+        }
+    )
+    match item.kind {
+        .App => {
+            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
+                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
+            } else {
+                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("g", glyph_app_fallback(), g_st)
+                }
+            }
+        }
+        .File => {
+            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
+                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
+            } else {
+                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("g", glyph_file_fallback(), g_st)
+                }
+            }
+        }
+        .Calc => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_calc(), g_st)
+            }
+        }
+        .Action => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", action_glyph(item.action_id), g_st)
+            }
+        }
+        .Web => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_web(), g_st)
+            }
+        }
+        .Clip => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_clipboard(), g_st)
+            }
+        }
+    }
+}
+
+pub fn draw_spotlight(s: SpotlightState, mut v: ui.View<SpotlightMsg>) {
+    let t = s.theme()
+
+    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, ui.Mods {}, .ToggleVisible)
+    v.key(.Down, ui.Mods {}, .MoveSelection { delta: 1i32 })
+    v.key(.Up, ui.Mods {}, .MoveSelection { delta: -1i32 })
+    v.key(.Enter, ui.Mods {}, .RunSelected)
+    v.key(.Escape, ui.Mods {}, .EscapePressed)
+
+    let shell_st = v.style(
+        ui.Style {
+            bg: .Some(t.window_bg)
+            radius: 8.0
+            clip_children: true
+            ..ui.Style.plain()
+        }
+    )
+    let in_clip = s.mode == .Clipboard
+    let search_icon_st = v.style(
+        ui.Style {
+            color: .Some(if in_clip { t.accent } else { t.text_secondary })
+            font: font_icon(19.0)
+            ..ui.Style.plain()
+        }
+    )
+    let clear_btn_st = v.style(
+        ui.Style {
+            color: .Some(t.text_secondary)
+            font: font_caption()
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 6.0
+            bg: .Some(t.text_primary.with_alpha(0.08))
+            ..ui.Style.plain()
+        }
+    )
+    let input_st = v.style(
+        ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(t.text_primary)
+            caret_ink: .Some(if s.caret_on { t.accent } else { ui.Color.clear() })
+            font: font_search()
+            pad: ui.Insets.xy(0.0, 4.0)
+            ..ui.Style.plain()
+        }
+    )
+    let row_sel_st = v.style(
+        ui.Style {
+            bg: .Some(t.row_active_top)
+            radius: 8.0
+            squircle: true
+            pad: ui.Insets.xy(12.0, 6.0)
+            ..ui.Style.plain()
+        }
+    )
+    let row_idle_st = v.style(
+        ui.Style {
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            ..ui.Style.plain()
+        }
+    )
+    let ttl_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_body_med()))
+    let ttl_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_body_med()))
+    let sub_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.76)).with_font(font_caption()))
+    let sub_idle_st = v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption()))
+    let calc_val_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_calc_hero()))
+    let calc_val_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_calc_hero()))
+    let ret_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.80)).with_font(font_caption()))
+
+    v.col("spotlight_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: shell_st }) { mut v =>
+        // Single pure macOS Spotlight search bar (60pt tall).
+        v.row("search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.row("lens", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", if in_clip { glyph_clipboard() } else { glyph_search() }, search_icon_st)
+            }
+            v.field(
+                "query",
+                if in_clip { "Search clipboard history…" } else { "Spotlight Search" },
+                s.query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: .Some(font_search()), style: input_st },
+                { move q => .SetQuery { query: move q } },
+            )
+            if in_clip && !s.clip_items.is_empty() {
+                v.row("clr_clip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: clear_btn_st }) { mut v =>
+                    v.text("lbl", "Clear", v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption())))
+                    v.on_click(.ClearClipboard)
+                }
+            }
+        }
+
+        // Results expand smoothly beneath the bar only when searching.
+        if !s.results.is_empty() {
+            divider(mut v, t, "d_top")
+            v.col("results", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+                for i in 0..s.results.len() {
+                    let item = s.results[i]
+                    let is_sel = i == s.selected
+                    if i == 0u64 && item.kind == .Calc {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
+                            v.row("l", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                draw_leading_icon(mut v, t, s, item, is_sel)
+                                v.text("expr", s.query.trim(), if is_sel { sub_sel_st } else { sub_idle_st })
+                            }
+                            v.row("r", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                v.text("val", item.target.clone(), if is_sel { calc_val_sel_st } else { calc_val_idle_st })
+                                if is_sel { v.text("ret", "↵", ret_st) }
+                            }
+                            v.on_click(.RunIndex { idx: i })
+                        }
+                    } else {
+                        let sub = compact_subtitle(item)
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
+                            draw_leading_icon(mut v, t, s, item, is_sel)
+                            v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("ttl", item.title.clone(), if is_sel { ttl_sel_st } else { ttl_idle_st })
+                                if !sub.is_empty() {
+                                    v.text("sub", sub, if is_sel { sub_sel_st } else { sub_idle_st })
+                                }
+                            }
+                            if is_sel {
+                                v.text("ret", "↵", ret_st)
+                            }
+                            v.on_click(.RunIndex { idx: i })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn query_field_id() -> ui.Id {
+    ui.Id.root().child("spotlight_root").child("search_bar").child("query")
+}
+
+priv fn sync_panel_geometry_and_cursors(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
+    if hwnd == 0u64 { return }
+    let target_h = spotlight_target_height(s)
+    Launcher.set_panel_size(hwnd, SPOTLIGHT_W.to_i32(), target_h) catch {
+        LaunchError { message, .. } => s.status = message
+    }
+    let has_calc = !s.results.is_empty() && s.results[0].kind == .Calc
+    let list_top = if has_calc { SPOTLIGHT_LIST_TOP + 16i32 } else { SPOTLIGHT_LIST_TOP }
+    Launcher.set_cursor_zones(hwnd, SPOTLIGHT_BAR_H, list_top, SPOTLIGHT_ROW_H, s.results.len().to_u32()) catch {
+        LaunchError { message, .. } => s.status = message
+    }
+}
+
+priv fn hide_and_trim(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
+    s.visible = false
+    Launcher.set_visible(hwnd, false) catch {
+        LaunchError { message, .. } => s.status = message
+    }
+    Launcher.trim_memory() catch {
+        LaunchError { message, .. } => s.status = message
+    }
+}
+
+priv fn execute_item(
+    mut s: SpotlightState,
+    item_idx: u64,
+    hwnd: u64,
+) needs { Launcher, Chrome, Tray } {
+    if item_idx >= s.results.len() { return }
+    let kind = s.results[item_idx].kind
+    let title = s.results[item_idx].title.clone()
+    let target = s.results[item_idx].target.clone()
+    let action_id = s.results[item_idx].action_id
+
+    match kind {
+        .Calc => {
+            Chrome.copy_text(target) catch {
+                ChromeError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.status = "Copied $target"
+            s.query = ""
+            refresh_results(mut s)
+            hide_and_trim(mut s, hwnd)
+        }
+        .App => {
+            Launcher.open_target(target) catch {
+                LaunchError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.status = "Opened $title"
+            s.query = ""
+            refresh_results(mut s)
+            hide_and_trim(mut s, hwnd)
+        }
+        .File => {
+            Launcher.open_target(target) catch {
+                LaunchError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.status = "Opened $title"
+            s.query = ""
+            refresh_results(mut s)
+            hide_and_trim(mut s, hwnd)
+        }
+        .Web => {
+            Launcher.open_target(target) catch {
+                LaunchError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.query = ""
+            refresh_results(mut s)
+            hide_and_trim(mut s, hwnd)
+        }
+        .Clip => {
+            Chrome.use_clipboard_entry(action_id, true) catch {
+                ChromeError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.visible = false
+            s.mode = .Search
+            s.clip_opened_direct = false
+            s.query = ""
+            s.files = []
+            s.selected = 0u64
+            refresh_results(mut s)
+        }
+        .Action => {
+            if action_id == 102u32 {
+                let items = Chrome.list_clipboard_history() catch { ChromeError { .. } => [] }
+                s.clip_items = move items
+                s.mode = .Clipboard
+                s.clip_opened_direct = false
+                s.query = ""
+                s.selected = 0u64
+                refresh_results(mut s)
+                return
+            }
+            if action_id == 103u32 {
+                return
+            }
+            if action_id == 100u32 {
+                s.theme_mode = if s.theme_mode == .Dark { .Light } else { .Dark }
+                Chrome.set_dark_mode(hwnd, s.theme_mode == .Dark) catch {
+                    ChromeError { message, .. } => s.status = message
+                }
+                if s.tray_enabled {
+                    Tray.set_menu(build_spotlight_tray_menu(s)) catch {
+                        TrayError { message, .. } => s.status = message
+                    }
+                }
+                return
+            }
+            if action_id == 101u32 {
+                let rescanned = Launcher.index_apps() catch {
+                    LaunchError { message, .. } => {
+                        s.status = message
+                        return
+                    }
+                }
+                s.apps = move rescanned
+                s.using_sample_apps = false
+                refresh_results(mut s)
+                return
+            }
+            if action_id >= 200u32 {
+                Launcher.open_target(target) catch {
+                    LaunchError { message, .. } => {
+                        s.status = message
+                        return
+                    }
+                }
+                s.query = ""
+                refresh_results(mut s)
+                hide_and_trim(mut s, hwnd)
+                return
+            }
+            Launcher.run_system_action(action_id) catch {
+                LaunchError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.query = ""
+            refresh_results(mut s)
+            hide_and_trim(mut s, hwnd)
+        }
+    }
+}
+
+pub fn update_spotlight(
+    mut s: SpotlightState,
+    move msg: SpotlightMsg,
+    mut cmds: ui.Cmds<SpotlightMsg>,
+    hwnd: u64,
+) needs { Launcher, Chrome, Tray } {
+    match move msg {
+        .SetQuery { query } => {
+            s.query = move query
+            s.status = ""
+            s.selected = 0u64
+            s.caret_on = true
+            if s.mode == .Clipboard {
+                refresh_results(mut s)
+                sync_panel_geometry_and_cursors(mut s, hwnd)
+                return
+            }
+            if should_skip_file_search(s.query) {
+                s.files = []
+            } else {
+                let found_files = Launcher.search_files(s.query) catch {
+                    LaunchError { .. } => []
+                }
+                s.files = move found_files
+            }
+            refresh_results(mut s)
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+        }
+        .MoveSelection { delta } => {
+            if s.results.is_empty() { return }
+            s.caret_on = true
+            let n = s.results.len()
+            if delta > 0i32 {
+                s.selected = (s.selected + 1u64) % n
+            } else if s.selected == 0u64 {
+                s.selected = n - 1u64
+            } else {
+                s.selected -= 1u64
+            }
+        }
+        .RunIndex { idx } => {
+            s.selected = idx
+            execute_item(mut s, idx, hwnd)
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+        }
+        .RunSelected => {
+            execute_item(mut s, s.selected, hwnd)
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+        }
+        .EscapePressed => {
+            if !s.query.is_empty() {
+                s.query = ""
+                s.files = []
+                s.selected = 0u64
+                refresh_results(mut s)
+                sync_panel_geometry_and_cursors(mut s, hwnd)
+            } else if s.mode == .Clipboard {
+                let was_direct = s.clip_opened_direct
+                s.mode = .Search
+                s.clip_opened_direct = false
+                s.selected = 0u64
+                refresh_results(mut s)
+                sync_panel_geometry_and_cursors(mut s, hwnd)
+                if was_direct {
+                    hide_and_trim(mut s, hwnd)
+                }
+            } else {
+                hide_and_trim(mut s, hwnd)
+            }
+        }
+        .OpenClipboard { direct } => {
+            let items = Chrome.list_clipboard_history() catch { ChromeError { .. } => [] }
+            s.clip_items = move items
+            s.mode = .Clipboard
+            s.clip_opened_direct = direct
+            s.query = ""
+            s.selected = 0u64
+            s.visible = true
+            s.caret_on = true
+            s.last_hover_row = -1i32
+            refresh_results(mut s)
+            let target_h = spotlight_target_height(s)
+            Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), target_h, 20u32) catch {
+                LaunchError { message, .. } => s.status = message
+            }
+            Launcher.set_visible(hwnd, true) catch {
+                LaunchError { message, .. } => s.status = message
+            }
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+            cmds.focus(query_field_id())
+        }
+        .ClearClipboard => {
+            Chrome.clear_clipboard_history() catch {
+                ChromeError { message, .. } => s.status = message
+            }
+            s.clip_items = []
+            s.query = ""
+            s.selected = 0u64
+            refresh_results(mut s)
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+            cmds.focus(query_field_id())
+        }
+        .ExitClipboard => {
+            s.mode = .Search
+            s.clip_opened_direct = false
+            s.query = ""
+            s.selected = 0u64
+            refresh_results(mut s)
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+            cmds.focus(query_field_id())
+        }
+        .ToggleVisible => {
+            if s.visible {
+                hide_and_trim(mut s, hwnd)
+            } else {
+                s.visible = true
+                s.caret_on = true
+                s.last_hover_row = -1i32
+                let target_h = spotlight_target_height(s)
+                Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), target_h, 20u32) catch {
+                    LaunchError { message, .. } => s.status = message
+                }
+                Launcher.set_visible(hwnd, true) catch {
+                    LaunchError { message, .. } => s.status = message
+                }
+                sync_panel_geometry_and_cursors(mut s, hwnd)
+                cmds.focus(query_field_id())
+            }
+        }
+        .ShowPanel => {
+            s.visible = true
+            s.caret_on = true
+            s.last_hover_row = -1i32
+            let target_h = spotlight_target_height(s)
+            Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), target_h, 20u32) catch {
+                LaunchError { message, .. } => s.status = message
+            }
+            Launcher.set_visible(hwnd, true) catch {
+                LaunchError { message, .. } => s.status = message
+            }
+            sync_panel_geometry_and_cursors(mut s, hwnd)
+            cmds.focus(query_field_id())
+        }
+        .SyncVisible => {
+            let was_vis = s.visible
+            let (is_vis, just_shown) = Launcher.take_visibility(hwnd) catch {
+                LaunchError { .. } => return
+            }
+            s.visible = is_vis
+            if just_shown || (is_vis && !was_vis) {
+                s.caret_on = true
+                s.last_hover_row = -1i32
+                sync_panel_geometry_and_cursors(mut s, hwnd)
+                cmds.focus(query_field_id())
+            }
+        }
+        .FocusQuery => {
+            s.visible = true
+            s.caret_on = true
+            s.last_hover_row = -1i32
+            cmds.focus(query_field_id())
+        }
+        .ToggleTheme => {
+            s.theme_mode = if s.theme_mode == .Dark { .Light } else { .Dark }
+            Chrome.set_dark_mode(hwnd, s.theme_mode == .Dark) catch {
+                ChromeError { message, .. } => s.status = message
+            }
+            if s.tray_enabled {
+                Tray.set_menu(build_spotlight_tray_menu(s)) catch {
+                    TrayError { message, .. } => s.status = message
+                }
+            }
+        }
+        .RebuildIndex => {
+            let rescanned = Launcher.index_apps() catch {
+                LaunchError { message, .. } => {
+                    s.status = message
+                    return
+                }
+            }
+            s.apps = move rescanned
+            s.using_sample_apps = false
+            refresh_results(mut s)
+        }
+        .BlinkCaret => {
+            if s.visible {
+                s.caret_on = !s.caret_on
+            }
+        }
+        .PollHover => {
+            if !s.visible || s.results.is_empty() { return }
+            let h = Launcher.hovered_row() catch {
+                LaunchError { .. } => return
+            }
+            if h != s.last_hover_row {
+                s.last_hover_row = h
+                if h >= 0i32 && h.to_u64() < s.results.len() {
+                    s.selected = h.to_u64()
+                }
+            }
+        }
+        .PollTray => {
+            if !s.tray_enabled { return }
+            let ev = Tray.poll() catch {
+                TrayError { .. } => return
+            }
+            match ev {
+                .LeftClick => {
+                    let (is_vis, _) = Launcher.take_visibility(hwnd) catch { LaunchError { .. } => (s.visible, false) }
+                    s.visible = is_vis
+                    cmds.send(.ToggleVisible)
+                }
+                .DoubleClick => cmds.send(.ShowPanel)
+                .MenuItem { id } => {
+                    match id {
+                        1u32 => cmds.send(.ShowPanel)
+                        2u32 => cmds.send(.RebuildIndex)
+                        3u32 => cmds.send(.ToggleTheme)
+                        4u32 => cmds.send(.OpenClipboard { direct: true })
+                        9u32 => cmds.quit()
+                        _ => ()
+                    }
+                }
+                .Readded => s.status = "Tray restored"
+                .None => ()
+                .RightClick => ()
+                .BalloonClick => cmds.send(.ShowPanel)
+                .Hotkey { id } => {
+                    // C already toggled ShowWindow/HideWindow immediately on WM_HOTKEY; sync Blood state & focus!
+                    if id == HOTKEY_TOGGLE_ID { cmds.send(.SyncVisible) }
+                }
+            }
+        }
+        .Quit => {
+            if s.tray_enabled {
+                Tray.remove() catch {
+                    TrayError { message, .. } => s.status = message
+                }
+            }
+            cmds.quit()
+        }
+    }
+}
+
+pub fn run_spotlight_app() -> u8 needs { ui.WindowHost, Launcher, Chrome, Tray } {
+    let state = SpotlightState.initial()
+    // Detach console immediately so no black window sits behind Spotlight.
+    Launcher.hide_console() catch {
+        LaunchError { message, .. } => state.status = message
+    }
+    let sys_dark = Chrome.system_is_dark() catch { ChromeError { .. } => true }
+    state.theme_mode = if sys_dark { .Dark } else { .Light }
+    state.accent_rgb = if sys_dark { 0x0A84FFu32 } else { 0x007AFFu32 }
+
+    let indexed = Launcher.index_apps() catch { LaunchError { .. } => [] }
+    if !indexed.is_empty() {
+        state.apps = move indexed
+        state.using_sample_apps = false
+    }
+
+    let rgba = make_app_icon_rgba(32u32, state.accent_rgb)
+    let tray_ok = try {
+        Tray.set_icon(rgba, 32u32, 32u32, "Spotlight (${state.hotkey_label})")?
+        Tray.set_menu(build_spotlight_tray_menu(state))?
+        true
+    } catch {
+        TrayError { .. } => false
+    }
+    state.tray_enabled = tray_ok
+
+    let r = ui.app.Runner.open<ui.app.Main, SpotlightMsg>()
+    defer r.close()
+    // Register native Windows 11 system icon font for crisp chrome glyphs.
+    r.font(ICON_FONT_SLOT, "Segoe Fluent Icons", 0u8)
+    // Ultra-low battery/CPU idle wait: Alt+Space wakes via WM_HOTKEY in <1ms with 0 timers.
+    r.set_idle_wait_ms(60_000u64)
+
+    let init_done = false
+    let hwnd: u64 = 0u64
+
+    while r.next(
+        mut state,
+        { st, mut sh =>
+            let kind = ui.app.WindowKind.FloatingPanel {
+                size: ui.Size.new(SPOTLIGHT_W, SPOTLIGHT_BAR_H.to_f32())
+                origin: .None
+                min: .None
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: true
+            }
+            let spec = ui.app.WindowSpec { kind, theme: .Dark }
+            sh.window_with(ui.app.MAIN, "Spotlight", spec)
+            // Blink caret at native 530ms rate ONLY while visible (0 wakeups while hidden).
+            if st.visible {
+                sh.every("caret", std.time.millis(530), .BlinkCaret)
+            }
+            // Hover updates are now event-driven via WM_MOUSEMOVE/WM_MOUSELEAVE (0 timer wakeups!).
+            // Gentle 1s tray-menu poll (Alt+Space / Alt+Shift+V use instant WM_HOTKEY).
+            sh.every("tray_poll", std.time.millis(1000), .PollTray)
+        },
+        { _win, s, mut v => draw_spotlight(s, mut v) },
+        { mut s, move msg, mut cmds => update_spotlight(mut s, move msg, mut cmds, hwnd) },
+    ) {
+        if !init_done {
+            let h = r.window_handle(ui.app.MAIN)
+            if h != 0u64 {
+                hwnd = h
+                init_done = true
+                Chrome.set_dark_mode(hwnd, state.theme_mode == .Dark) catch {
+                    ChromeError { message, .. } => state.status = message
+                }
+                Chrome.set_backdrop(hwnd, .None) catch {
+                    ChromeError { message, .. } => state.status = message
+                }
+                Chrome.set_corners(hwnd, .Round) catch {
+                    ChromeError { message, .. } => state.status = message
+                }
+                Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H, 20u32) catch {
+                    LaunchError { message, .. } => state.status = message
+                }
+                Launcher.set_cursor_zones(hwnd, SPOTLIGHT_BAR_H, SPOTLIGHT_LIST_TOP, SPOTLIGHT_ROW_H, 0u32) catch {
+                    LaunchError { message, .. } => state.status = message
+                }
+                Launcher.set_visible(hwnd, true) catch {
+                    LaunchError { message, .. } => state.status = message
+                }
+                // Bind global Alt+Space directly onto Spotlight's HWND (0 polling, <1ms wakeup).
+                let bound = try {
+                    Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 1u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
+                    true
+                } catch {
+                    LaunchError { .. } => try {
+                        Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 5u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
+                        state.hotkey_label = "Alt+Shift+Space"
+                        true
+                    } catch {
+                        LaunchError { .. } => false
+                    }
+                }
+                if !bound {
+                    state.hotkey_label = "Tray"
+                }
+                // Bind Alt+Shift+V directly onto Spotlight's HWND for instant Clipboard History access.
+                Chrome.register_clip_hotkey(hwnd, HOTKEY_CLIP_ID, 0x56u32, 5u32) catch {
+                    ChromeError { message, .. } => state.status = message
+                }
+            }
+        }
+        if hwnd != 0u64 {
+            let clip_req = Chrome.take_clip_open_request() catch {
+                ChromeError { .. } => false
+            }
+            if clip_req {
+                let _ = r.send(mut state, ui.app.MAIN, .OpenClipboard { direct: true }) { mut s, move msg, mut cmds =>
+                    update_spotlight(mut s, move msg, mut cmds, hwnd)
+                }
+            }
+            let (is_vis, just_shown) = Launcher.take_visibility(hwnd) catch {
+                LaunchError { .. } => (state.visible, false)
+            }
+            let was_vis = state.visible
+            state.visible = is_vis
+            if just_shown || (is_vis && !was_vis) {
+                state.caret_on = true
+                state.last_hover_row = -1i32
+                sync_panel_geometry_and_cursors(mut state, hwnd)
+                let _ = r.send(mut state, ui.app.MAIN, .FocusQuery) { mut s, move msg, mut cmds =>
+                    update_spotlight(mut s, move msg, mut cmds, hwnd)
+                }
+            }
+            if state.visible && !state.results.is_empty() {
+                let hrow = Launcher.hovered_row() catch { LaunchError { .. } => state.last_hover_row }
+                if hrow != state.last_hover_row {
+                    state.last_hover_row = hrow
+                    if hrow >= 0i32 && hrow.to_u64() < state.results.len() {
+                        state.selected = hrow.to_u64()
+                    }
+                }
+            }
+            ensure_visible_icons(mut state, hwnd)
+        }
+    }
+
+    if state.tray_enabled {
+        Tray.remove() catch {
+            TrayError { message, .. } => state.status = message
+        }
+    }
+    0u8
+}

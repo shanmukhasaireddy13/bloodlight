@@ -1,0 +1,10 @@
+*.exe
+*.obj
+*.pdb
+*.lib
+*.ilk
+*.exp
+.blood/
+build/
+target/
+out/

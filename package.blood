@@ -1,0 +1,29 @@
+/// `bloodlight` — Fast, native macOS Spotlight & Clipboard History launcher for Windows, built in Blood.
+Package {
+    name: "bloodlight"
+    entry: "bloodlight.main"
+    caps: [.Env]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_winui_*"]
+        common: Link { include_dirs: ["win"] }
+        macos: Link {
+            c_sources: ["win/winui_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["win/winui_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["win/winui_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["shell32", "user32", "gdi32", "dwmapi", "advapi32", "ole32", "psapi"]
+        }
+    }
+}

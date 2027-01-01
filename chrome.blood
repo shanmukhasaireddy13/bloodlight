@@ -1,0 +1,387 @@
+﻿/// Windows 11 DWM chrome (Mica / Acrylic / Mica Alt, immersive dark mode, rounded corners,
+/// always-on-top, system accent color, and UTF-8 clipboard) with a pure test double.
+namespace bloodlight
+
+priv const CHROME_OK: i32 = 0i32
+priv const CHROME_EMPTY: i32 = 1i32
+priv const CHROME_ERR_UNSUPPORTED: i32 = -1i32
+
+@derive(Eq)
+pub struct ClipEntry {
+    pub id: u32
+    pub chars: u64
+    pub age_secs: u64
+    pub preview: str
+}
+
+pub fn parse_clip_history_tsv(tsv: str) -> Vec<ClipEntry> {
+    let out: Vec<ClipEntry> = []
+    for raw in tsv.lines() {
+        let line = raw.trim_end()
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 { continue }
+        let id = std.num.parse_u64(cols[0]) catch {
+            Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let chars = std.num.parse_u64(cols[1]) catch {
+            Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let age_secs = std.num.parse_u64(cols[2]) catch {
+            Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let preview = cols[3].clone()
+        if preview.is_empty() { continue }
+        out.push(ClipEntry { id: id.to_u32(), chars, age_secs, preview })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Backdrop {
+    Auto
+    None
+    Mica
+    Acrylic
+    MicaAlt
+}
+
+pub fn Backdrop.label(b: Backdrop) -> str {
+    match b {
+        .Auto => "Auto"
+        .None => "Solid"
+        .Mica => "Mica"
+        .Acrylic => "Acrylic"
+        .MicaAlt => "Mica Alt"
+    }
+}
+
+pub fn Backdrop.code(b: Backdrop) -> u32 {
+    match b {
+        .Auto => 0u32
+        .None => 1u32
+        .Mica => 2u32
+        .Acrylic => 3u32
+        .MicaAlt => 4u32
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CornerStyle {
+    Default
+    Sharp
+    Round
+    RoundSmall
+}
+
+pub fn CornerStyle.label(c: CornerStyle) -> str {
+    match c {
+        .Default => "Default"
+        .Sharp => "Sharp"
+        .Round => "Rounded"
+        .RoundSmall => "Small"
+    }
+}
+
+pub fn CornerStyle.code(c: CornerStyle) -> u32 {
+    match c {
+        .Default => 0u32
+        .Sharp => 1u32
+        .Round => 2u32
+        .RoundSmall => 3u32
+    }
+}
+
+@derive(Eq)
+pub struct ChromeError {
+    pub message: str
+    pub unsupported: bool = false
+}
+
+pub extern service ChromeSys {
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_dark_mode(hwnd: u64, dark: u32) -> i32 = "blood_winui_chrome_set_dark_mode"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_backdrop(hwnd: u64, backdrop: u32) -> i32 = "blood_winui_chrome_set_backdrop"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_corners(hwnd: u64, corner_pref: u32) -> i32 = "blood_winui_chrome_set_corners"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_topmost(hwnd: u64, topmost: u32) -> i32 = "blood_winui_chrome_set_topmost"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_cursor(hwnd: u64, cursor_kind: u32) -> i32 = "blood_winui_chrome_set_cursor"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn system_is_dark(mut out_dark: u32) -> i32 = "blood_winui_chrome_system_is_dark"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn accent_rgb(mut out_rgb: u32) -> i32 = "blood_winui_chrome_accent_rgb"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn clipboard_set_text(utf8: [u8]) -> i32 = "blood_winui_clipboard_set_text"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn clipboard_history_list(mut out_buf: [u8], mut out_len: u64) -> i32 = "blood_winui_clipboard_history_list"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn clipboard_history_use(id: u32, do_paste: u32) -> i32 = "blood_winui_clipboard_history_use"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn clipboard_history_clear() -> i32 = "blood_winui_clipboard_history_clear"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn clipboard_take_open_request(mut out_open: u32) -> i32 = "blood_winui_clipboard_take_open_request"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn register_clip_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32) -> i32 = "blood_winui_window_register_clip_hotkey"
+}
+
+pub service Chrome {
+    fn set_dark_mode(hwnd: u64, dark: bool) fails { ChromeError }
+    fn set_backdrop(hwnd: u64, backdrop: Backdrop) fails { ChromeError }
+    fn set_corners(hwnd: u64, corners: CornerStyle) fails { ChromeError }
+    fn set_topmost(hwnd: u64, topmost: bool) fails { ChromeError }
+    fn set_cursor(hwnd: u64, cursor: ui.PointerCursor) fails { ChromeError }
+    fn system_is_dark() -> bool fails { ChromeError }
+    fn accent_rgb() -> u32 fails { ChromeError }
+    fn copy_text(text: str) fails { ChromeError }
+    fn list_clipboard_history() -> Vec<ClipEntry> fails { ChromeError }
+    fn use_clipboard_entry(id: u32, do_paste: bool) fails { ChromeError }
+    fn clear_clipboard_history() fails { ChromeError }
+    fn take_clip_open_request() -> bool fails { ChromeError }
+    fn register_clip_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32) fails { ChromeError }
+}
+
+priv fn chrome_status(rc: i32, ctx: str) fails { ChromeError } {
+    if rc == CHROME_OK { return }
+    if rc == CHROME_ERR_UNSUPPORTED {
+        fail ChromeError { message: "$ctx is only available on Windows", unsupported: true }
+    }
+    fail ChromeError { message: "$ctx failed (code $rc)" }
+}
+
+pub layer Chrome.Live: Chrome needs { ChromeSys } {
+    fn set_dark_mode(hwnd: u64, dark: bool) fails { ChromeError } {
+        chrome_status(ChromeSys.set_dark_mode(hwnd, if dark { 1u32 } else { 0u32 }), "chrome.set_dark_mode")?
+    }
+
+    fn set_backdrop(hwnd: u64, backdrop: Backdrop) fails { ChromeError } {
+        chrome_status(ChromeSys.set_backdrop(hwnd, backdrop.code()), "chrome.set_backdrop")?
+    }
+
+    fn set_corners(hwnd: u64, corners: CornerStyle) fails { ChromeError } {
+        chrome_status(ChromeSys.set_corners(hwnd, corners.code()), "chrome.set_corners")?
+    }
+
+    fn set_topmost(hwnd: u64, topmost: bool) fails { ChromeError } {
+        chrome_status(ChromeSys.set_topmost(hwnd, if topmost { 1u32 } else { 0u32 }), "chrome.set_topmost")?
+    }
+
+    fn set_cursor(hwnd: u64, cursor: ui.PointerCursor) fails { ChromeError } {
+        chrome_status(ChromeSys.set_cursor(hwnd, cursor.raw()), "chrome.set_cursor")?
+    }
+
+    fn system_is_dark() -> bool fails { ChromeError } {
+        let dark: u32 = 1u32
+        chrome_status(ChromeSys.system_is_dark(mut dark), "chrome.system_is_dark")?
+        dark != 0u32
+    }
+
+    fn accent_rgb() -> u32 fails { ChromeError } {
+        let rgb: u32 = 0x60CDFFu32
+        chrome_status(ChromeSys.accent_rgb(mut rgb), "chrome.accent_rgb")?
+        rgb
+    }
+
+    fn copy_text(text: str) fails { ChromeError } {
+        chrome_status(ChromeSys.clipboard_set_text(std.bytes.of_str(text).view_of()), "chrome.copy_text")?
+    }
+
+    fn list_clipboard_history() -> Vec<ClipEntry> fails { ChromeError } {
+        let probe: Vec<u8> = []
+        let needed: u64 = 0u64
+        let rc = ChromeSys.clipboard_history_list(mut probe.items.slice_mut(0u64, 0u64), mut needed)
+        if rc == CHROME_ERR_UNSUPPORTED {
+            fail ChromeError { message: "chrome.list_clipboard_history is only available on Windows", unsupported: true }
+        }
+        if rc == CHROME_OK && needed == 0u64 { return [] }
+        if rc != CHROME_EMPTY && rc != CHROME_OK {
+            fail ChromeError { message: "chrome.list_clipboard_history failed (code $rc)" }
+        }
+        let buf = Vec.filled<u8>(needed + 256u64, 0u8)
+        let actual: u64 = 0u64
+        let rc2 = ChromeSys.clipboard_history_list(mut buf.items.slice_mut(0u64, buf.len()), mut actual)
+        if rc2 != CHROME_OK {
+            fail ChromeError { message: "chrome.list_clipboard_history failed (code $rc2)" }
+        }
+        let used = buf.slice(0u64, actual)
+        let text = std.text.from_utf8(used) catch {
+            _ => fail ChromeError { message: "Invalid UTF-8 in clipboard history" }
+        }
+        parse_clip_history_tsv(text)
+    }
+
+    fn use_clipboard_entry(id: u32, do_paste: bool) fails { ChromeError } {
+        let flag = if do_paste { 1u32 } else { 0u32 }
+        chrome_status(ChromeSys.clipboard_history_use(id, flag), "chrome.use_clipboard_entry")?
+    }
+
+    fn clear_clipboard_history() fails { ChromeError } {
+        chrome_status(ChromeSys.clipboard_history_clear(), "chrome.clear_clipboard_history")?
+    }
+
+    fn take_clip_open_request() -> bool fails { ChromeError } {
+        let open: u32 = 0u32
+        chrome_status(ChromeSys.clipboard_take_open_request(mut open), "chrome.take_clip_open_request")?
+        open != 0u32
+    }
+
+    fn register_clip_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32) fails { ChromeError } {
+        chrome_status(ChromeSys.register_clip_hotkey(hwnd, id, vk, mods), "chrome.register_clip_hotkey")?
+    }
+}
+
+pub struct ChromeMemoryState {
+    pub dark: bool = true
+    pub backdrop: Backdrop = .Mica
+    pub corners: CornerStyle = .Round
+    pub topmost: bool = false
+    pub cursor: ui.PointerCursor = .Default
+    pub system_dark: bool = true
+    pub accent: u32 = 0x60CDFFu32
+    pub last_copied: str = ""
+    pub history: Vec<ClipEntry> = []
+    pub next_clip_id: u32 = 1u32
+    pub clip_open_req: bool = false
+    pub last_pasted_id: u32 = 0u32
+}
+
+pub service ChromeCtrl {
+    fn snapshot() -> ChromeMemoryState
+}
+
+pub layer Chrome.Memory: Chrome, ChromeCtrl {
+    let state: Shared<Mutex<ChromeMemoryState>> = Shared.new_mutex(ChromeMemoryState {})
+
+    fn set_dark_mode(_hwnd: u64, dark: bool) fails { ChromeError } {
+        state.with_mutex { mut st => st.dark = dark }
+    }
+
+    fn set_backdrop(_hwnd: u64, backdrop: Backdrop) fails { ChromeError } {
+        state.with_mutex { mut st => st.backdrop = backdrop }
+    }
+
+    fn set_corners(_hwnd: u64, corners: CornerStyle) fails { ChromeError } {
+        state.with_mutex { mut st => st.corners = corners }
+    }
+
+    fn set_topmost(_hwnd: u64, topmost: bool) fails { ChromeError } {
+        state.with_mutex { mut st => st.topmost = topmost }
+    }
+
+    fn set_cursor(_hwnd: u64, cursor: ui.PointerCursor) fails { ChromeError } {
+        state.with_mutex { mut st => st.cursor = cursor }
+    }
+
+    fn system_is_dark() -> bool fails { ChromeError } {
+        state.with_mutex { mut st => st.system_dark }
+    }
+
+    fn accent_rgb() -> u32 fails { ChromeError } {
+        state.with_mutex { mut st => st.accent }
+    }
+
+    fn copy_text(text: str) fails { ChromeError } {
+        state.with_mutex { mut st =>
+            st.last_copied = text.clone()
+            let t = text.trim().clone()
+            if !t.is_empty() {
+                let next: Vec<ClipEntry> = [ClipEntry { id: st.next_clip_id, chars: t.len(), age_secs: 0u64, preview: t.clone() }]
+                st.next_clip_id += 1u32
+                for e in st.history {
+                    if e.preview != t && next.len() < 50u64 {
+                        next.push(ClipEntry { id: e.id, chars: e.chars, age_secs: e.age_secs, preview: e.preview.clone() })
+                    }
+                }
+                st.history = move next
+            }
+        }
+    }
+
+    fn list_clipboard_history() -> Vec<ClipEntry> fails { ChromeError } {
+        state.with_mutex { mut st =>
+            let out: Vec<ClipEntry> = []
+            for e in st.history {
+                out.push(ClipEntry { id: e.id, chars: e.chars, age_secs: e.age_secs, preview: e.preview.clone() })
+            }
+            out
+        }
+    }
+
+    fn use_clipboard_entry(id: u32, _do_paste: bool) fails { ChromeError } {
+        state.with_mutex { mut st =>
+            let found = false
+            let picked = ClipEntry { id: 0u32, chars: 0u64, age_secs: 0u64, preview: "" }
+            for e in st.history {
+                if e.id == id {
+                    found = true
+                    picked = ClipEntry { id: e.id, chars: e.chars, age_secs: 0u64, preview: e.preview.clone() }
+                }
+            }
+            if found {
+                st.last_copied = picked.preview.clone()
+                st.last_pasted_id = id
+                let next: Vec<ClipEntry> = [ClipEntry { id: picked.id, chars: picked.chars, age_secs: 0u64, preview: picked.preview.clone() }]
+                for e in st.history {
+                    if e.id != id {
+                        next.push(ClipEntry { id: e.id, chars: e.chars, age_secs: e.age_secs, preview: e.preview.clone() })
+                    }
+                }
+                st.history = move next
+            }
+        }
+    }
+
+    fn clear_clipboard_history() fails { ChromeError } {
+        state.with_mutex { mut st => st.history = [] }
+    }
+
+    fn take_clip_open_request() -> bool fails { ChromeError } {
+        state.with_mutex { mut st =>
+            let v = st.clip_open_req
+            st.clip_open_req = false
+            v
+        }
+    }
+
+    fn register_clip_hotkey(_hwnd: u64, _id: u32, _vk: u32, _mods: u32) fails { ChromeError } {}
+
+    fn snapshot() -> ChromeMemoryState {
+        state.with_mutex { mut st =>
+            let hcopy: Vec<ClipEntry> = []
+            for e in st.history {
+                hcopy.push(ClipEntry { id: e.id, chars: e.chars, age_secs: e.age_secs, preview: e.preview.clone() })
+            }
+            ChromeMemoryState {
+                dark: st.dark
+                backdrop: st.backdrop
+                corners: st.corners
+                topmost: st.topmost
+                cursor: st.cursor
+                system_dark: st.system_dark
+                accent: st.accent
+                last_copied: st.last_copied.clone()
+                history: move hcopy
+                next_clip_id: st.next_clip_id
+                clip_open_req: st.clip_open_req
+                last_pasted_id: st.last_pasted_id
+            }
+        }
+    }
+}

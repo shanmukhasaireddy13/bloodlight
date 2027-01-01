@@ -1,0 +1,241 @@
+﻿/// Unit and headless render tests for Spotlight for Windows.
+namespace bloodlight
+
+test "calc evaluates arithmetic, parens, powers, sqrt, and percentage" {
+    assert eval_calc("24 * 16") == .Some("384")
+    assert eval_calc("(100 + 25) / 5") == .Some("25")
+    assert eval_calc("2^10") == .Some("1024")
+    assert eval_calc("sqrt(144)") == .Some("12")
+    assert eval_calc("15% of 240") == .Some("36")
+    assert eval_calc("10 / 0") == .None
+    assert eval_calc("notepad") == .None
+    assert eval_calc("7.5 + 2.25") == .Some("9.75")
+}
+
+test "fuzzy_score ranks exact > prefix > substring > subsequence" {
+    let exact = fuzzy_score("code", "code")
+    let prefix = fuzzy_score("code", "CodeRunner")
+    let sub = fuzzy_score("code", "Visual Studio Code")
+    let fuzz = fuzzy_score("vsc", "Visual Studio Code")
+    let miss = fuzzy_score("zzz", "Visual Studio Code")
+    assert exact > prefix
+    assert prefix > sub
+    assert sub > fuzz
+    assert fuzz > 0i32
+    assert miss == 0i32
+}
+
+test "spotlight search ranks calc first, matches apps, and supports web prefixes" {
+    let apps = sample_apps()
+    let calc_res = build_spotlight_results("12 * 12", apps, [], 8u64)
+    assert calc_res.len() >= 1u64
+    assert calc_res[0].kind == .Calc
+    assert calc_res[0].target == "144"
+
+    let app_res = build_spotlight_results("vsc", apps, [], 8u64)
+    assert app_res[0].kind == .App
+    assert app_res[0].title == "Visual Studio Code"
+
+    let gh_res = build_spotlight_results("gh anomalyco/blood", apps, [], 8u64)
+    assert gh_res.len() == 1u64
+    assert gh_res[0].kind == .Web
+    assert gh_res[0].target.contains("github.com/search")
+
+    let wifi_res = build_spotlight_results("wifi", apps, [], 8u64)
+    assert wifi_res[0].target == "ms-settings:network-wifi"
+
+    let bt_res = build_spotlight_results("bluetooth", apps, [], 8u64)
+    assert bt_res[0].target == "ms-settings:bluetooth"
+
+    let disp_res = build_spotlight_results("display", apps, [], 8u64)
+    assert disp_res[0].target == "ms-settings:display"
+
+    let uninst_res = build_spotlight_results("uninstall", apps, [], 8u64)
+    assert uninst_res[0].target == "ms-settings:appsfeatures"
+}
+
+test "spotlight state flow runs calc copy, app launch, and escape hide" {
+    provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
+        let s = SpotlightState.initial()
+        let cmds = ui.Cmds.new<SpotlightMsg>()
+
+        update_spotlight(mut s, .SetQuery { query: "2^8" }, mut cmds, 0u64)
+        assert s.results[0].kind == .Calc
+        update_spotlight(mut s, .RunSelected, mut cmds, 0u64)
+        assert ChromeCtrl.snapshot().last_copied == "256"
+
+        update_spotlight(mut s, .SetQuery { query: "chrome" }, mut cmds, 0u64)
+        update_spotlight(mut s, .RunSelected, mut cmds, 0u64)
+        assert LauncherCtrl.last_opened() is .Some(_)
+        assert !s.visible
+
+        update_spotlight(mut s, .ToggleVisible, mut cmds, 0u64)
+        assert s.visible
+        assert s.caret_on
+        assert LauncherCtrl.was_centered()
+
+        update_spotlight(mut s, .BlinkCaret, mut cmds, 0u64)
+        assert !s.caret_on
+        update_spotlight(mut s, .BlinkCaret, mut cmds, 0u64)
+        assert s.caret_on
+    }
+}
+
+test "headless spotlight renders empty, calculator, and web states cleanly" {
+    let scene = ui.Scene.new<SpotlightMsg>(680.0, 440.0)
+    let sh = ui.FakeShell {}
+    let s = SpotlightState.initial()
+    let queries = ["", "25 * 40", "vsc", "gh blood"]
+    let frames: u64 = 0u64
+    for q in queries {
+        s.query = q.clone()
+        s.results = build_spotlight_results(s.query, s.apps, [], 9u64)
+        scene.invalidate()
+        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_spotlight)
+        frames += 1u64
+    }
+    assert frames == 4u64
+    let empty_s = SpotlightState.initial()
+    assert spotlight_target_height(empty_s) == 60i32
+    empty_s.results = build_spotlight_results("chrome", empty_s.apps, [], 8u64)
+    assert spotlight_target_height(empty_s) > 60i32
+}
+
+test "settings pages outrank competing exact-named nested folders" {
+    let apps = sample_apps()
+    let files = [
+        AppEntry { name: "WiFi", path: "C:\\Users\\demo\\esp32\\libraries\\WiFi" }
+        AppEntry { name: "WiFiProv", path: "C:\\Users\\demo\\esp32\\libraries\\WiFiProv" }
+        AppEntry { name: "display", path: "C:\\Users\\demo\\go\\pkg\\mod\\golang.org\\x\\text\\language\\display" }
+    ]
+    let wifi_res = build_spotlight_results("wifi", apps, files, 8u64)
+    assert wifi_res[0].kind == .Action
+    assert wifi_res[0].target == "ms-settings:network-wifi"
+
+    let disp_res = build_spotlight_results("display", apps, files, 8u64)
+    assert disp_res[0].kind == .Action
+    assert disp_res[0].target == "ms-settings:display"
+}
+
+test "calc boundaries handle invalid input, negatives, and huge magnitudes safely" {
+    assert eval_calc("") == .None
+    assert eval_calc("   ") == .None
+    assert eval_calc("(((") == .None
+    assert eval_calc("sqrt(-1)") == .None
+    assert eval_calc("0% of 100") == .Some("0")
+    assert eval_calc("-5 + 2") == .Some("-3")
+    assert eval_calc("10^-2") == .Some("0.01")
+    // Values >= 9e15 must not overflow format_calc_value's u64 scaling path.
+    assert eval_calc("10^16") == .None || eval_calc("10^16") == .Some("10000000000000000")
+    assert eval_calc("10^17") == .None || eval_calc("10^17") == .Some("100000000000000000")
+}
+
+test "parent_folder and parse_file_pairs handle Windows paths and deduplication" {
+    assert parent_folder("C:\\Users\\lions\\Downloads\\report.pdf") == "C:\\Users\\lions\\Downloads"
+    assert parent_folder("/home/dev/project/main.blood") == "/home/dev/project"
+    assert parent_folder("README.md") == ""
+
+    let tsv = "README.md\tC:\\a\\README.md\nREADME.md\tC:\\b\\README.md\nREADME.md\tc:\\a\\readme.md\n"
+    let parsed = parse_file_pairs(tsv)
+    assert parsed.len() == 2u64
+}
+
+test "url_encode_query escapes spaces and reserved characters" {
+    let apps = sample_apps()
+    let r = build_spotlight_results("g c++ & rust", apps, [], 8u64)
+    assert r.len() == 1u64
+    assert r[0].target == "https://www.google.com/search?q=c%2B%2B+%26+rust"
+}
+
+test "update_spotlight covers double Escape, wrap navigation, and FocusQuery" {
+    provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
+        let s = SpotlightState.initial()
+        let cmds = ui.Cmds.new<SpotlightMsg>()
+
+        update_spotlight(mut s, .SetQuery { query: "ch" }, mut cmds, 0u64)
+        let n = s.results.len()
+        assert n >= 2u64
+        assert s.selected == 0u64
+
+        // Up from 0 wraps to last item; Down from last wraps to 0.
+        update_spotlight(mut s, .MoveSelection { delta: -1i32 }, mut cmds, 0u64)
+        assert s.selected == n - 1u64
+        update_spotlight(mut s, .MoveSelection { delta: 1i32 }, mut cmds, 0u64)
+        assert s.selected == 0u64
+
+        // First Escape clears query and stays visible.
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert s.query.is_empty()
+        assert s.visible
+
+        // Second Escape hides panel.
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert !s.visible
+
+        // FocusQuery restores visible + caret_on + resets hover.
+        s.last_hover_row = 3i32
+        s.caret_on = false
+        update_spotlight(mut s, .FocusQuery, mut cmds, 0u64)
+        assert s.visible
+        assert s.caret_on
+        assert s.last_hover_row == -1i32
+    }
+}
+
+test "clipboard history picker parses, filters, promotes, clears, and handles Escape" {
+    let parsed = parse_clip_history_tsv("7\t12\t5\thello world!\n9\t4\t120\tcode\n")
+    assert parsed.len() == 2u64
+    assert parsed[0].id == 7u32
+    assert parsed[0].chars == 12u64
+    assert parsed[1].age_secs == 120u64
+
+    let apps = sample_apps()
+    let clip_hit = build_spotlight_results("cb", apps, [], 8u64)
+    assert clip_hit[0].action_id == 102u32
+    assert clip_hit[0].title == "Clipboard History"
+
+    provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
+        Chrome.copy_text("first snippet")?
+        Chrome.copy_text("second alpha")?
+        Chrome.copy_text("third beta")?
+
+        let s = SpotlightState.initial()
+        let cmds = ui.Cmds.new<SpotlightMsg>()
+
+        // Open from search (direct = false): newest first.
+        update_spotlight(mut s, .OpenClipboard { direct: false }, mut cmds, 0u64)
+        assert s.mode == .Clipboard
+        assert s.results.len() == 3u64
+        assert s.results[0].title == "third beta"
+
+        // Filter narrows clipboard history live.
+        update_spotlight(mut s, .SetQuery { query: "first" }, mut cmds, 0u64)
+        assert s.results.len() == 1u64
+        assert s.results[0].title == "first snippet"
+
+        // Picking an item copies/promotes it, exits Clipboard mode, and hides.
+        update_spotlight(mut s, .RunSelected, mut cmds, 0u64)
+        assert !s.visible
+        assert s.mode == .Search
+        assert ChromeCtrl.snapshot().last_copied == "first snippet"
+        let hist_after = Chrome.list_clipboard_history()?
+        assert hist_after[0].preview == "first snippet"
+
+        // Direct open (Alt+Shift+V): Esc with empty query hides directly.
+        update_spotlight(mut s, .OpenClipboard { direct: true }, mut cmds, 0u64)
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert !s.visible
+        assert s.mode == .Search
+
+        // ClearClipboard empties history and shows calm empty row.
+        update_spotlight(mut s, .OpenClipboard { direct: false }, mut cmds, 0u64)
+        update_spotlight(mut s, .ClearClipboard, mut cmds, 0u64)
+        assert s.clip_items.is_empty()
+        assert s.results[0].title == "Clipboard history is empty"
+
+        // Non-direct Esc with empty query returns to Search without hiding.
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert s.visible
+        assert s.mode == .Search
+    }
+}

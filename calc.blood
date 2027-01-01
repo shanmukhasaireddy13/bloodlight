@@ -1,0 +1,244 @@
+﻿/// Safe, zero-panic live math evaluator for Spotlight (`24 * 16`, `(10+5)^2`, `15% of 240`).
+namespace bloodlight
+
+priv struct CalcParser {
+    pub src: str
+    pub pos: u64 = 0u64
+}
+
+priv fn skip_ws(mut p: CalcParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn peek_byte(mut p: CalcParser) -> u8 {
+    skip_ws(mut p)
+    if p.pos >= p.src.len() { return 0u8 }
+    p.src.byte(p.pos)
+}
+
+priv fn parse_number(mut p: CalcParser) -> Option<f64> {
+    skip_ws(mut p)
+    let start = p.pos
+    let saw_digit = false
+    let saw_dot = false
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+            p.pos += 1u64
+        } else if b == 46u8 && !saw_dot {
+            saw_dot = true
+            p.pos += 1u64
+        } else if b == 44u8 {
+            // Allow thousands commas like 1,000 + 250
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if !saw_digit { return .None }
+    let seg = p.src[start..p.pos].clone()
+    let raw = seg.replace(",", "")
+    let v = std.num.parse_f64(raw) catch {
+        Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn pow_f64(base: f64, exp: f64) -> Option<f64> {
+    if exp == 0.0 { return .Some(1.0) }
+    if base == 0.0 {
+        if exp < 0.0 { return .None }
+        return .Some(0.0)
+    }
+    let rounded = exp.round()
+    if (exp - rounded).abs() < 0.0000001 && rounded >= -64.0 && rounded <= 64.0 {
+        let n = rounded.to_i64()
+        let neg = n < 0i64
+        let k = if neg { 0i64 - n } else { n }
+        let acc = 1.0
+        for _ in 0..k.to_u64() {
+            acc = acc * base
+        }
+        if neg { return .Some(1.0 / acc) }
+        return .Some(acc)
+    }
+    if base < 0.0 { return .None }
+    .Some(std.f64.pow(base, exp))
+}
+
+priv fn parse_primary(mut p: CalcParser) -> Option<f64> {
+    let b = peek_byte(mut p)
+    if b == 40u8 { // '('
+        p.pos += 1u64
+        let inner = parse_add(mut p)?
+        if peek_byte(mut p) != 41u8 { return .None } // ')'
+        p.pos += 1u64
+        return .Some(inner)
+    }
+    if b == 115u8 || b == 83u8 { // 's' / 'S' -> sqrt(...)
+        let seg = p.src[p.pos..p.src.len()].clone()
+        let rest = std.text.ascii_lower_str(seg)
+        if rest.starts_with("sqrt(") {
+            p.pos += 5u64
+            let inner = parse_add(mut p)?
+            if inner < 0.0 || peek_byte(mut p) != 41u8 { return .None }
+            p.pos += 1u64
+            return .Some(inner.sqrt())
+        }
+    }
+    if b == 112u8 || b == 80u8 { // 'pi'
+        let seg = p.src[p.pos..p.src.len()].clone()
+        let rest = std.text.ascii_lower_str(seg)
+        if rest.starts_with("pi") {
+            p.pos += 2u64
+            return .Some(3.141592653589793)
+        }
+    }
+    parse_number(mut p)
+}
+
+priv fn parse_unary(mut p: CalcParser) -> Option<f64> {
+    let b = peek_byte(mut p)
+    if b == 43u8 { // '+'
+        p.pos += 1u64
+        return parse_unary(mut p)
+    }
+    if b == 45u8 { // '-'
+        p.pos += 1u64
+        let v = parse_unary(mut p)?
+        return .Some(0.0 - v)
+    }
+    parse_primary(mut p)
+}
+
+priv fn parse_pow(mut p: CalcParser) -> Option<f64> {
+    let left = parse_unary(mut p)?
+    if peek_byte(mut p) == 94u8 { // '^'
+        p.pos += 1u64
+        let right = parse_pow(mut p)?
+        return pow_f64(left, right)
+    }
+    .Some(left)
+}
+
+priv fn parse_mul(mut p: CalcParser) -> Option<f64> {
+    let acc = parse_pow(mut p)?
+    while true {
+        let b = peek_byte(mut p)
+        if b == 42u8 || b == 120u8 || b == 88u8 { // '*' or 'x'/'X'
+            p.pos += 1u64
+            let rhs = parse_pow(mut p)?
+            acc = acc * rhs
+        } else if b == 47u8 { // '/'
+            p.pos += 1u64
+            let rhs = parse_pow(mut p)?
+            if rhs == 0.0 { return .None }
+            acc = acc / rhs
+        } else if b == 37u8 { // '%'
+            p.pos += 1u64
+            let rhs = parse_pow(mut p)?
+            if rhs == 0.0 { return .None }
+            acc = acc - (acc / rhs).trunc() * rhs
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+priv fn parse_add(mut p: CalcParser) -> Option<f64> {
+    let acc = parse_mul(mut p)?
+    while true {
+        let b = peek_byte(mut p)
+        if b == 43u8 { // '+'
+            p.pos += 1u64
+            let rhs = parse_mul(mut p)?
+            acc = acc + rhs
+        } else if b == 45u8 { // '-'
+            p.pos += 1u64
+            let rhs = parse_mul(mut p)?
+            acc = acc - rhs
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v < 9.0e15 && v > -9.0e15
+}
+
+/// Formats a finite `f64` cleanly without ugly trailing `.000000`.
+pub fn format_calc_value(v: f64) -> str {
+    let rounded = v.round()
+    if ((v - rounded).abs() < 0.000000001 || v.abs() >= 9.0e12) && v.abs() < 9.0e15 {
+        return "${rounded.to_i64()}"
+    }
+    // Round to 6 decimal places and strip trailing zeros.
+    let scaled = (v * 1000000.0).round()
+    let neg = scaled < 0.0
+    let abs_scaled = if neg { (0.0 - scaled).to_u64() } else { scaled.to_u64() }
+    let int_part = abs_scaled / 1000000u64
+    let frac_part = abs_scaled % 1000000u64
+    let frac_str = "$frac_part"
+    while frac_str.len() < 6u64 {
+        let padded = "0"
+        padded.push(frac_str)
+        frac_str = move padded
+    }
+    let trim_end = frac_str.len()
+    while trim_end > 0u64 && frac_str.byte(trim_end - 1u64) == 48u8 {
+        trim_end -= 1u64
+    }
+    let sign = if neg { "-" } else { "" }
+    if trim_end == 0u64 {
+        "$sign$int_part"
+    } else {
+        let clean_frac = frac_str[0..trim_end].clone()
+        "$sign$int_part.$clean_frac"
+    }
+}
+
+priv fn has_math_operator(q: str) -> bool {
+    let low = std.text.ascii_lower_str(q)
+    q.contains("+") || q.contains("-") || q.contains("*") || q.contains("/") ||
+        q.contains("^") || q.contains("%") || q.contains("(") ||
+        low.contains("sqrt(") || low.contains(" of ") || low == "pi"
+}
+
+/// Evaluates expressions like `24 * 16`, `(100 + 25) / 5`, `2^10`, `sqrt(144)`, or `15% of 240`.
+pub fn eval_calc(query: str) -> Option<str> {
+    let q = query.trim()
+    if q.is_empty() || !has_math_operator(q) { return .None }
+
+    // Support "<pct>% of <num>" shorthand.
+    let low = std.text.ascii_lower_str(q)
+    if low.contains("% of ") {
+        let parts = low.split("% of ")
+        if parts.len() == 2u64 {
+            let pct_p = CalcParser { src: parts[0].trim().clone() }
+            let val_p = CalcParser { src: parts[1].trim().clone() }
+            let pct = parse_add(mut pct_p)?
+            let val = parse_add(mut val_p)?
+            if peek_byte(mut pct_p) != 0u8 || peek_byte(mut val_p) != 0u8 { return .None }
+            let r = (pct / 100.0) * val
+            if !is_finite_f64(r) { return .None }
+            return .Some(format_calc_value(r))
+        }
+    }
+
+    let p = CalcParser { src: q.clone() }
+    let v = parse_add(mut p)?
+    if peek_byte(mut p) != 0u8 { return .None }
+    if !is_finite_f64(v) { return .None }
+    .Some(format_calc_value(v))
+}

@@ -1,0 +1,340 @@
+﻿/// Native Windows System Tray service (solves anomalyco/blood#169) with a deterministic
+/// in-memory test double (`Tray.Memory`) so tray workflows are unit-testable on every OS.
+namespace bloodlight
+
+priv const TRAY_OK: i32 = 0i32
+priv const TRAY_EMPTY: i32 = 1i32
+priv const TRAY_ERR_UNSUPPORTED: i32 = -1i32
+
+@derive(Copy, Eq)
+pub enum NotifyKind {
+    Info
+    Warning
+    Error
+    Plain
+}
+
+@derive(Eq)
+pub struct TrayError {
+    pub message: str
+    pub unsupported: bool = false
+}
+
+@derive(Eq)
+pub struct TrayMenuItem {
+    pub id: u32
+    pub label: str
+    pub separator: bool = false
+    pub checked: bool = false
+    pub disabled: bool = false
+}
+
+pub fn TrayMenuItem.item(id: u32, label: str) -> TrayMenuItem {
+    TrayMenuItem { id, label: label.clone() }
+}
+
+pub fn TrayMenuItem.checked_item(id: u32, label: str, checked: bool) -> TrayMenuItem {
+    TrayMenuItem { id, label: label.clone(), checked }
+}
+
+pub fn TrayMenuItem.sep() -> TrayMenuItem {
+    TrayMenuItem { id: 0u32, label: "", separator: true }
+}
+
+@derive(Copy, Eq)
+pub enum TrayEvent {
+    None
+    LeftClick
+    DoubleClick
+    RightClick
+    MenuItem { id: u32 }
+    BalloonClick
+    Readded
+    Hotkey { id: u32 }
+}
+
+pub fn encode_tray_menu(items: [TrayMenuItem]) -> str {
+    let out: str = ""
+    for item in items {
+        let flags: u32 = 0u32
+        if item.separator { flags = flags | 1u32 }
+        if item.checked { flags = flags | 2u32 }
+        if item.disabled { flags = flags | 4u32 }
+        let safe_label = item.label.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        out.push("${item.id}\t${flags}\t${safe_label}\n")
+    }
+    out
+}
+
+/// Generates a crisp Fluent-style square RGBA8 icon (rounded cobalt-cyan badge with glowing ring).
+pub fn make_app_icon_rgba(size: u32, accent_rgb: u32) -> Vec<u8> {
+    let dim = size.to_u64()
+    let out = Vec.with_capacity<u8>(dim * dim * 4)
+    let ar = ((accent_rgb >> 16) & 255u32).to_f32()
+    let ag = ((accent_rgb >> 8) & 255u32).to_f32()
+    let ab = (accent_rgb & 255u32).to_f32()
+    let half = size.to_f32() * 0.5
+    let pad = size.to_f32() * 0.08
+    let corner = size.to_f32() * 0.24
+    let max_d = half - pad
+
+    for y in 0..dim {
+        let fy = y.to_f32() + 0.5 - half
+        for x in 0..dim {
+            let fx = x.to_f32() + 0.5 - half
+            let ax = if fx < 0.0 { 0.0 - fx } else { fx }
+            let ay = if fy < 0.0 { 0.0 - fy } else { fy }
+            let qx = ax - (max_d - corner)
+            let qy = ay - (max_d - corner)
+            let ox = if qx > 0.0 { qx } else { 0.0 }
+            let oy = if qy > 0.0 { qy } else { 0.0 }
+            let outside = (ox * ox + oy * oy).sqrt()
+            let inside = if qx > qy { qx } else { qy }
+            let inside_clamped = if inside < 0.0 { inside } else { 0.0 }
+            let sdf = outside + inside_clamped - corner
+
+            if sdf > 0.7 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            } else {
+                // Dark Fluent tile with accent ring in the middle.
+                let r_dist = (fx * fx + fy * fy).sqrt() / half
+                let is_ring = r_dist > 0.34 && r_dist < 0.58
+                let is_dot = r_dist < 0.19
+                let cov = if sdf < -0.5 { 1.0 } else { (0.7 - sdf) / 1.2 }
+                let alpha = (cov * 255.0).to_u8()
+                if is_ring || is_dot {
+                    out.push(ar.to_u8())
+                    out.push(ag.to_u8())
+                    out.push(ab.to_u8())
+                    out.push(alpha)
+                } else {
+                    // Subtle vertical gradient slate base.
+                    let t = y.to_f32() / size.to_f32()
+                    let br = (28.0 + t * 14.0).to_u8()
+                    let bg = (34.0 + t * 14.0).to_u8()
+                    let bb = (48.0 + t * 18.0).to_u8()
+                    out.push(br)
+                    out.push(bg)
+                    out.push(bb)
+                    out.push(alpha)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub extern service TraySys {
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_icon(rgba: [u8], width: u32, height: u32, tooltip: [u8]) -> i32 = "blood_winui_tray_set_icon"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_tooltip(tooltip: [u8]) -> i32 = "blood_winui_tray_set_tooltip"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn set_menu(spec: [u8]) -> i32 = "blood_winui_tray_set_menu"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn notify(title: [u8], body: [u8], kind: u32) -> i32 = "blood_winui_tray_notify"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn poll(mut out_kind: u32, mut out_item_id: u32) -> i32 = "blood_winui_tray_poll"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn register_hotkey(id: u32, vk: u32, mods: u32) -> i32 = "blood_winui_tray_register_hotkey"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn remove() -> i32 = "blood_winui_tray_remove"
+}
+
+pub service Tray {
+    fn set_icon(rgba: [u8], width: u32, height: u32, tooltip: str) fails { TrayError }
+    fn set_tooltip(tooltip: str) fails { TrayError }
+    fn set_menu(items: [TrayMenuItem]) fails { TrayError }
+    fn notify(title: str, body: str, kind: NotifyKind) fails { TrayError }
+    fn poll() -> TrayEvent fails { TrayError }
+    fn register_hotkey(id: u32, vk: u32, mods: u32) fails { TrayError }
+    fn remove() fails { TrayError }
+}
+
+priv fn tray_status(rc: i32, ctx: str) fails { TrayError } {
+    if rc == TRAY_OK { return }
+    if rc == TRAY_ERR_UNSUPPORTED {
+        fail TrayError { message: "$ctx is only available on Windows", unsupported: true }
+    }
+    fail TrayError { message: "$ctx failed (code $rc)" }
+}
+
+pub layer Tray.Live: Tray needs { TraySys } {
+    fn set_icon(rgba: [u8], width: u32, height: u32, tooltip: str) fails { TrayError } {
+        let rc = TraySys.set_icon(rgba, width, height, std.bytes.of_str(tooltip).view_of())
+        tray_status(rc, "tray.set_icon")?
+    }
+
+    fn set_tooltip(tooltip: str) fails { TrayError } {
+        let rc = TraySys.set_tooltip(std.bytes.of_str(tooltip).view_of())
+        tray_status(rc, "tray.set_tooltip")?
+    }
+
+    fn set_menu(items: [TrayMenuItem]) fails { TrayError } {
+        let spec = encode_tray_menu(items)
+        let rc = TraySys.set_menu(std.bytes.of_str(spec).view_of())
+        tray_status(rc, "tray.set_menu")?
+    }
+
+    fn notify(title: str, body: str, kind: NotifyKind) fails { TrayError } {
+        let k: u32 = match kind {
+            .Info => 0u32
+            .Warning => 1u32
+            .Error => 2u32
+            .Plain => 3u32
+        }
+        let rc = TraySys.notify(std.bytes.of_str(title).view_of(), std.bytes.of_str(body).view_of(), k)
+        tray_status(rc, "tray.notify")?
+    }
+
+    fn poll() -> TrayEvent fails { TrayError } {
+        let kind: u32 = 0u32
+        let item_id: u32 = 0u32
+        let rc = TraySys.poll(mut kind, mut item_id)
+        if rc == TRAY_EMPTY { return .None }
+        tray_status(rc, "tray.poll")?
+        match kind {
+            1u32 => .LeftClick
+            2u32 => .DoubleClick
+            3u32 => .RightClick
+            4u32 => .MenuItem { id: item_id }
+            5u32 => .BalloonClick
+            6u32 => .Readded
+            7u32 => .Hotkey { id: item_id }
+            _ => .None
+        }
+    }
+
+    fn register_hotkey(id: u32, vk: u32, mods: u32) fails { TrayError } {
+        let rc = TraySys.register_hotkey(id, vk, mods)
+        tray_status(rc, "tray.register_hotkey")?
+    }
+
+    fn remove() fails { TrayError } {
+        let rc = TraySys.remove()
+        tray_status(rc, "tray.remove")?
+    }
+}
+
+pub struct TrayMemoryState {
+    pub active: bool = false
+    pub tooltip: str = ""
+    pub icon_width: u32 = 0u32
+    pub icon_height: u32 = 0u32
+    pub menu_spec: str = ""
+    pub notifications: Vec<str> = []
+    pub queue: Vec<TrayEvent> = []
+    pub readd_count: u64 = 0u64
+}
+
+pub service TrayCtrl {
+    fn push_event(ev: TrayEvent)
+    fn simulate_explorer_restart()
+    fn is_active() -> bool
+    fn tooltip() -> str
+    fn menu_spec() -> str
+    fn notification_count() -> u64
+    fn last_notification() -> Option<str>
+    fn readd_count() -> u64
+}
+
+pub layer Tray.Memory: Tray, TrayCtrl {
+    let state: Shared<Mutex<TrayMemoryState>> = Shared.new_mutex(TrayMemoryState {})
+
+    fn set_icon(_rgba: [u8], width: u32, height: u32, tooltip: str) fails { TrayError } {
+        if width == 0u32 || height == 0u32 {
+            fail TrayError { message: "icon dimensions must be positive" }
+        }
+        state.with_mutex { mut st =>
+            st.active = true
+            st.icon_width = width
+            st.icon_height = height
+            st.tooltip = tooltip.clone()
+        }
+    }
+
+    fn set_tooltip(tooltip: str) fails { TrayError } {
+        let ok = state.with_mutex { mut st =>
+            if !st.active { false } else {
+                st.tooltip = tooltip.clone()
+                true
+            }
+        }
+        if !ok { fail TrayError { message: "tray icon not added" } }
+    }
+
+    fn set_menu(items: [TrayMenuItem]) fails { TrayError } {
+        let spec = encode_tray_menu(items)
+        state.with_mutex { mut st => st.menu_spec = move spec }
+    }
+
+    fn notify(title: str, body: str, _kind: NotifyKind) fails { TrayError } {
+        let ok = state.with_mutex { mut st =>
+            if !st.active { false } else {
+                st.notifications.push("$title: $body")
+                true
+            }
+        }
+        if !ok { fail TrayError { message: "tray icon not added" } }
+    }
+
+    fn poll() -> TrayEvent fails { TrayError } {
+        state.with_mutex { mut st =>
+            if st.queue.is_empty() { return .None }
+            let ev = st.queue[0]
+            let rest: Vec<TrayEvent> = []
+            for i in 1..st.queue.len() {
+                rest.push(st.queue[i])
+            }
+            st.queue = move rest
+            ev
+        }
+    }
+
+    fn register_hotkey(_id: u32, _vk: u32, _mods: u32) fails { TrayError } {
+        ()
+    }
+
+    fn remove() fails { TrayError } {
+        state.with_mutex { mut st =>
+            st.active = false
+            st.tooltip = ""
+            st.menu_spec = ""
+            st.queue.clear()
+        }
+    }
+
+    fn push_event(ev: TrayEvent) {
+        state.with_mutex { mut st => st.queue.push(ev) }
+    }
+
+    fn simulate_explorer_restart() {
+        state.with_mutex { mut st =>
+            if st.active {
+                st.readd_count += 1u64
+                st.queue.push(.Readded)
+            }
+        }
+    }
+
+    fn is_active() -> bool { state.with_mutex { mut st => st.active } }
+    fn tooltip() -> str { state.with_mutex { mut st => st.tooltip.clone() } }
+    fn menu_spec() -> str { state.with_mutex { mut st => st.menu_spec.clone() } }
+    fn notification_count() -> u64 { state.with_mutex { mut st => st.notifications.len() } }
+    fn last_notification() -> Option<str> {
+        state.with_mutex { mut st =>
+            if st.notifications.is_empty() { return .None }
+            .Some(st.notifications[st.notifications.len() - 1].clone())
+        }
+    }
+    fn readd_count() -> u64 { state.with_mutex { mut st => st.readd_count } }
+}

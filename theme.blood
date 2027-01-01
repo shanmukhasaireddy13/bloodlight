@@ -1,0 +1,224 @@
+﻿/// Pure neutral graphite macOS Spotlight design tokens (zero neon, zero hue-tinted surfaces).
+/// Real full-color OS application icons carry the color; chrome stays calm and exact.
+namespace bloodlight
+
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+@derive(Copy, Eq)
+pub enum Tone {
+    Neutral
+    Accent
+    Success
+    Warning
+    Danger
+}
+
+pub struct Theme {
+    pub mode: ThemeMode
+    // Pure neutral graphite surfaces (macOS Sequoia / Sonoma Spotlight)
+    pub window_bg: ui.Color
+    pub window_top: ui.Color
+    pub sidebar_bg: ui.Color
+    pub card_bg: ui.Color
+    pub card_alt_bg: ui.Color
+    pub card_hover: ui.Color
+    pub control_bg: ui.Color
+    pub control_hover: ui.Color
+    pub control_pressed: ui.Color
+    pub subtle_hover: ui.Color
+    pub subtle_pressed: ui.Color
+    pub row_active_top: ui.Color
+    pub row_active_bot: ui.Color
+    pub kbd_bg: ui.Color
+    pub kbd_border: ui.Color
+    // Quiet hairline borders (6-14% neutral alpha)
+    pub stroke: ui.Color
+    pub stroke_strong: ui.Color
+    pub divider: ui.Color
+    pub rim_highlight: ui.Color
+    // Three neutral text roles (+ on-accent white)
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_tertiary: ui.Color
+    pub text_on_accent: ui.Color
+    // Single macOS system blue accent (#0A84FF dark / #007AFF light)
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_border: ui.Color
+    // Restrained semantic colors (only for meaning)
+    pub success: ui.Color
+    pub success_soft: ui.Color
+    pub warning: ui.Color
+    pub warning_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_hover: ui.Color
+    pub danger_soft: ui.Color
+    // 4px scale radii & spacing
+    pub radius_control: f32 = 8.0
+    pub radius_card: f32 = 12.0
+    pub radius_shell: f32 = 16.0
+    pub radius_pill: f32 = 999.0
+    pub space_xs: f32 = 4.0
+    pub space_sm: f32 = 8.0
+    pub space_md: f32 = 12.0
+    pub space_lg: f32 = 16.0
+    pub space_xl: f32 = 24.0
+}
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        mode: .Dark
+        window_bg: ui.Color.srgb(30u8, 30u8, 30u8, 1.0)
+        window_top: ui.Color.srgb(36u8, 36u8, 36u8, 1.0)
+        sidebar_bg: ui.Color.srgb(24u8, 24u8, 24u8, 1.0)
+        card_bg: ui.Color.srgb(38u8, 38u8, 38u8, 1.0)
+        card_alt_bg: ui.Color.srgb(32u8, 32u8, 32u8, 1.0)
+        card_hover: ui.Color.srgb(46u8, 46u8, 46u8, 1.0)
+        control_bg: ui.Color.srgb(48u8, 48u8, 48u8, 1.0)
+        control_hover: ui.Color.srgb(58u8, 58u8, 58u8, 1.0)
+        control_pressed: ui.Color.srgb(40u8, 40u8, 40u8, 1.0)
+        subtle_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+        subtle_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.04)
+        row_active_top: ui.Color.srgb(10u8, 132u8, 255u8, 0.92)
+        row_active_bot: ui.Color.srgb(10u8, 120u8, 238u8, 0.92)
+        kbd_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+        kbd_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+        stroke: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+        stroke_strong: ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+        divider: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+        rim_highlight: ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+        text_primary: ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        text_secondary: ui.Color.srgb(152u8, 152u8, 157u8, 1.0)
+        text_tertiary: ui.Color.srgb(110u8, 110u8, 115u8, 1.0)
+        text_on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        accent: ui.Color.srgb(10u8, 132u8, 255u8, 1.0)
+        accent_hover: ui.Color.srgb(42u8, 148u8, 255u8, 1.0)
+        accent_pressed: ui.Color.srgb(0u8, 112u8, 224u8, 1.0)
+        accent_soft: ui.Color.srgb(10u8, 132u8, 255u8, 0.18)
+        accent_border: ui.Color.srgb(10u8, 132u8, 255u8, 0.40)
+        success: ui.Color.srgb(48u8, 209u8, 88u8, 1.0)
+        success_soft: ui.Color.srgb(48u8, 209u8, 88u8, 0.14)
+        warning: ui.Color.srgb(255u8, 159u8, 10u8, 1.0)
+        warning_soft: ui.Color.srgb(255u8, 159u8, 10u8, 0.14)
+        danger: ui.Color.srgb(255u8, 69u8, 58u8, 1.0)
+        danger_hover: ui.Color.srgb(255u8, 92u8, 82u8, 1.0)
+        danger_soft: ui.Color.srgb(255u8, 69u8, 58u8, 0.14)
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        mode: .Light
+        window_bg: ui.Color.srgb(246u8, 246u8, 246u8, 1.0)
+        window_top: ui.Color.srgb(250u8, 250u8, 250u8, 1.0)
+        sidebar_bg: ui.Color.srgb(236u8, 236u8, 236u8, 1.0)
+        card_bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        card_alt_bg: ui.Color.srgb(242u8, 242u8, 242u8, 1.0)
+        card_hover: ui.Color.srgb(238u8, 238u8, 238u8, 1.0)
+        control_bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        control_hover: ui.Color.srgb(242u8, 242u8, 242u8, 1.0)
+        control_pressed: ui.Color.srgb(232u8, 232u8, 232u8, 1.0)
+        subtle_hover: ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+        subtle_pressed: ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
+        row_active_top: ui.Color.srgb(0u8, 122u8, 255u8, 0.94)
+        row_active_bot: ui.Color.srgb(0u8, 110u8, 235u8, 0.94)
+        kbd_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
+        kbd_border: ui.Color.srgb(0u8, 0u8, 0u8, 0.12)
+        stroke: ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
+        stroke_strong: ui.Color.srgb(0u8, 0u8, 0u8, 0.14)
+        divider: ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+        rim_highlight: ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
+        text_primary: ui.Color.srgb(29u8, 29u8, 31u8, 1.0)
+        text_secondary: ui.Color.srgb(110u8, 110u8, 115u8, 1.0)
+        text_tertiary: ui.Color.srgb(142u8, 142u8, 147u8, 1.0)
+        text_on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        accent: ui.Color.srgb(0u8, 122u8, 255u8, 1.0)
+        accent_hover: ui.Color.srgb(20u8, 134u8, 255u8, 1.0)
+        accent_pressed: ui.Color.srgb(0u8, 102u8, 214u8, 1.0)
+        accent_soft: ui.Color.srgb(0u8, 122u8, 255u8, 0.12)
+        accent_border: ui.Color.srgb(0u8, 122u8, 255u8, 0.34)
+        success: ui.Color.srgb(40u8, 167u8, 69u8, 1.0)
+        success_soft: ui.Color.srgb(40u8, 167u8, 69u8, 0.12)
+        warning: ui.Color.srgb(201u8, 112u8, 0u8, 1.0)
+        warning_soft: ui.Color.srgb(255u8, 159u8, 10u8, 0.14)
+        danger: ui.Color.srgb(215u8, 0u8, 21u8, 1.0)
+        danger_hover: ui.Color.srgb(190u8, 0u8, 18u8, 1.0)
+        danger_soft: ui.Color.srgb(255u8, 59u8, 48u8, 0.12)
+    }
+}
+
+pub fn Theme.for_mode(mode: ThemeMode) -> Theme {
+    match mode {
+        .Dark => Theme.dark()
+        .Light => Theme.light()
+    }
+}
+
+pub fn Theme.with_accent_rgb(t: Theme, rgb: u32) -> Theme {
+    let base = ui.Color.from_rgb(rgb, 1.0)
+    let hover = ui.Color.mix_srgb(base, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.14)
+    let pressed = ui.Color.mix_srgb(base, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.14)
+    Theme {
+        accent: base
+        accent_hover: hover
+        accent_pressed: pressed
+        accent_soft: base.with_alpha(if t.mode == .Dark { 0.18 } else { 0.12 })
+        accent_border: base.with_alpha(0.38)
+        row_active_top: base.with_alpha(0.92)
+        row_active_bot: base.with_alpha(0.88)
+        ..t
+    }
+}
+
+pub fn Theme.token_theme(t: Theme) -> ui.tokens.Theme {
+    match t.mode {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+    }
+}
+
+pub fn Theme.tone_fg(t: Theme, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => t.text_secondary
+        .Accent => t.accent
+        .Success => t.success
+        .Warning => t.warning
+        .Danger => t.danger
+    }
+}
+
+pub fn Theme.tone_bg(t: Theme, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => t.subtle_hover
+        .Accent => t.accent_soft
+        .Success => t.success_soft
+        .Warning => t.warning_soft
+        .Danger => t.danger_soft
+    }
+}
+
+// Native macOS Spotlight type scale (weights 400 & 500 only; tabular mono for math/figures).
+pub const ICON_FONT_SLOT: u8 = 16u8
+
+pub fn font_display() -> ui.Font { ui.Font.sized(24.0, 2u8) }
+pub fn font_title() -> ui.Font { ui.Font.sized(18.0, 2u8) }
+pub fn font_subtitle() -> ui.Font { ui.Font.sized(14.0, 2u8) }
+pub fn font_search() -> ui.Font { ui.Font.sized(21.0, 0u8) }
+pub fn font_body() -> ui.Font { ui.Font.sized(13.0, 0u8) }
+pub fn font_body_med() -> ui.Font { ui.Font.sized(13.5, 1u8) }
+pub fn font_body_strong() -> ui.Font { ui.Font.sized(13.5, 2u8) }
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.5, 0u8) }
+pub fn font_caption_strong() -> ui.Font { ui.Font.sized(11.0, 1u8) }
+pub fn font_section() -> ui.Font { ui.Font.sized(11.0, 1u8) }
+pub fn font_kpi() -> ui.Font { ui.Font.sized(28.0, 6u8) }
+pub fn font_calc_hero() -> ui.Font { ui.Font.sized(28.0, 6u8) }
+pub fn font_mono() -> ui.Font { ui.Font.sized(12.0, 4u8) }
+pub fn font_mono_tab() -> ui.Font { ui.Font.sized(11.5, 6u8) }
+pub fn font_kbd() -> ui.Font { ui.Font.sized(11.0, 0u8) }
+pub fn font_icon(size_pt: f32) -> ui.Font { ui.Font.sized(size_pt, ICON_FONT_SLOT) }

@@ -1,0 +1,654 @@
+﻿/// Spotlight search engine: fuzzy scoring, Start Menu app index, quick actions,
+/// file search, web fallback, and `Launcher` service with deterministic `Launcher.Memory`.
+namespace bloodlight
+
+priv const LAUNCH_OK: i32 = 0i32
+priv const LAUNCH_EMPTY: i32 = 1i32
+priv const LAUNCH_ERR_UNSUPPORTED: i32 = -1i32
+
+@derive(Copy, Eq)
+pub enum ItemKind {
+    Calc
+    App
+    Action
+    File
+    Web
+    Clip
+}
+
+pub fn ItemKind.label(k: ItemKind) -> str {
+    match k {
+        .Calc => "CALC"
+        .App => "APP"
+        .Action => "ACTION"
+        .File => "FILE"
+        .Web => "WEB"
+        .Clip => "CLIP"
+    }
+}
+
+pub fn ItemKind.tone(k: ItemKind) -> Tone {
+    match k {
+        .Calc => .Success
+        .App => .Accent
+        .Action => .Warning
+        .File => .Neutral
+        .Web => .Accent
+        .Clip => .Accent
+    }
+}
+
+@derive(Eq)
+pub struct LaunchError {
+    pub message: str
+    pub unsupported: bool = false
+}
+
+@derive(Eq)
+pub struct AppEntry {
+    pub name: str
+    pub path: str
+}
+
+@derive(Eq)
+pub struct SpotlightItem {
+    pub kind: ItemKind
+    pub title: str
+    pub subtitle: str
+    pub target: str
+    pub action_id: u32 = 0u32
+    pub score: i32 = 0i32
+}
+
+priv fn strip_seps(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 45u8 && b != 95u8 && b != 32u8 {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// Scores `query` against `text` using Spotlight-style fuzzy matching.
+/// Higher score = better match; `0` means no match.
+pub fn fuzzy_score(query: str, text: str) -> i32 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return 10i32 }
+    let t = std.text.ascii_lower_str(text)
+    if t.is_empty() { return 0i32 }
+    if t == q { return 1000i32 }
+    if t.starts_with(q) {
+        let bonus = if t.len() <= q.len() + 4u64 { 80i32 } else { 40i32 }
+        return 800i32 + bonus - t.len().to_i32()
+    }
+    if t.contains(q) {
+        let idx = t.find(q) catch { NotFound { .. } => 99u64 }
+        let at_word = idx > 0u64 && (t.byte(idx - 1u64) == 32u8 || t.byte(idx - 1u64) == 45u8 || t.byte(idx - 1u64) == 95u8)
+        let base = if at_word { 660i32 } else { 520i32 }
+        return base - idx.to_i32()
+    }
+    // Subsequence match with consecutive + word-boundary bonuses.
+    let qi: u64 = 0u64
+    let score: i32 = 0i32
+    let last_hit: i32 = -2i32
+    for ti in 0..t.len() {
+        if qi >= q.len() { break }
+        if t.byte(ti) == q.byte(qi) {
+            let ti_i = ti.to_i32()
+            score += 20i32
+            if ti_i == last_hit + 1i32 { score += 18i32 }
+            if ti == 0u64 || t.byte(ti - 1u64) == 32u8 || t.byte(ti - 1u64) == 45u8 { score += 15i32 }
+            last_hit = ti_i
+            qi += 1u64
+        }
+    }
+    if qi < q.len() { return 0i32 }
+    let out = 200i32 + score - t.len().to_i32()
+    if out < 1i32 { 1i32 } else { out }
+}
+
+pub fn parse_tsv_pairs(tsv: str) -> Vec<AppEntry> {
+    let out: Vec<AppEntry> = []
+    let seen = Set.new<str>()
+    for raw in tsv.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2u64 { continue }
+        let name = cols[0].trim().clone()
+        let path = cols[1].trim().clone()
+        if name.is_empty() || path.is_empty() { continue }
+        let key = std.text.ascii_lower_str(name)
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key)
+        out.push(AppEntry { name, path })
+    }
+    out
+}
+
+/// Deduplicates files by full path so identically named files in different folders all appear.
+pub fn parse_file_pairs(tsv: str) -> Vec<AppEntry> {
+    let out: Vec<AppEntry> = []
+    let seen = Set.new<str>()
+    for raw in tsv.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2u64 { continue }
+        let name = cols[0].trim().clone()
+        let path = cols[1].trim().clone()
+        if name.is_empty() || path.is_empty() { continue }
+        let key = std.text.ascii_lower_str(path)
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key)
+        out.push(AppEntry { name, path })
+    }
+    out
+}
+
+pub fn builtin_actions() -> Vec<SpotlightItem> {
+    [
+        // Core system actions
+        SpotlightItem { kind: .Action, title: "Windows Settings", subtitle: "System preferences", target: "ms-settings:", action_id: 3u32 }
+        SpotlightItem { kind: .Action, title: "Task Manager", subtitle: "Processes and performance", target: "taskmgr.exe", action_id: 4u32 }
+        SpotlightItem { kind: .Action, title: "Terminal", subtitle: "Windows Terminal or PowerShell", target: "wt.exe", action_id: 5u32 }
+        SpotlightItem { kind: .Action, title: "File Explorer", subtitle: "Browse files and drives", target: "explorer.exe", action_id: 6u32 }
+        SpotlightItem { kind: .Action, title: "Lock PC", subtitle: "Lock this Windows session", target: "lock", action_id: 1u32 }
+        SpotlightItem { kind: .Action, title: "Empty Recycle Bin", subtitle: "Clear deleted items", target: "recycle", action_id: 2u32 }
+        SpotlightItem { kind: .Action, title: "Toggle Dark / Light Mode", subtitle: "Switch Spotlight appearance", target: "theme", action_id: 100u32 }
+        SpotlightItem { kind: .Action, title: "Rebuild App Index", subtitle: "Rescan Start Menu apps", target: "reindex", action_id: 101u32 }
+        SpotlightItem { kind: .Action, title: "Clipboard History", subtitle: "Browse, search, and paste copied text (Alt+Shift+V)", target: "clipboard-history", action_id: 102u32 }
+
+        // Internal Windows Settings (ms-settings: deep links)
+        SpotlightItem { kind: .Action, title: "Display Settings", subtitle: "Monitor, resolution, brightness, HDR", target: "ms-settings:display", action_id: 201u32 }
+        SpotlightItem { kind: .Action, title: "Sound Settings", subtitle: "Audio output, volume, speakers, headphones", target: "ms-settings:sound", action_id: 202u32 }
+        SpotlightItem { kind: .Action, title: "Notifications", subtitle: "Alerts, Do Not Disturb, banners", target: "ms-settings:notifications", action_id: 203u32 }
+        SpotlightItem { kind: .Action, title: "Power & Battery", subtitle: "Sleep, screen timeout, power mode", target: "ms-settings:powersleep", action_id: 204u32 }
+        SpotlightItem { kind: .Action, title: "Storage", subtitle: "Disk space, cleanup, temporary files", target: "ms-settings:storagesense", action_id: 205u32 }
+        SpotlightItem { kind: .Action, title: "Clipboard Settings", subtitle: "Clipboard history and sync", target: "ms-settings:clipboard", action_id: 206u32 }
+        SpotlightItem { kind: .Action, title: "Bluetooth & Devices", subtitle: "Pair headphones, controllers, mice", target: "ms-settings:bluetooth", action_id: 207u32 }
+        SpotlightItem { kind: .Action, title: "Printers & Scanners", subtitle: "Manage printers and print queue", target: "ms-settings:printers", action_id: 208u32 }
+        SpotlightItem { kind: .Action, title: "Mouse Settings", subtitle: "Pointer speed, scrolling, buttons", target: "ms-settings:mousetouchpad", action_id: 209u32 }
+        SpotlightItem { kind: .Action, title: "Keyboard Settings", subtitle: "Input layout, repeat rate, shortcuts", target: "ms-settings:keyboard", action_id: 210u32 }
+        SpotlightItem { kind: .Action, title: "Wi-Fi Settings", subtitle: "Wireless networks and saved hotspots", target: "ms-settings:network-wifi", action_id: 211u32 }
+        SpotlightItem { kind: .Action, title: "Network & Internet", subtitle: "Ethernet, status, DNS, connection", target: "ms-settings:network-status", action_id: 212u32 }
+        SpotlightItem { kind: .Action, title: "VPN Settings", subtitle: "Virtual private networks", target: "ms-settings:network-vpn", action_id: 213u32 }
+        SpotlightItem { kind: .Action, title: "Proxy Settings", subtitle: "HTTP proxy and auto-detect", target: "ms-settings:network-proxy", action_id: 214u32 }
+        SpotlightItem { kind: .Action, title: "Personalization", subtitle: "Background, wallpaper, themes", target: "ms-settings:personalization-background", action_id: 215u32 }
+        SpotlightItem { kind: .Action, title: "Colors & Dark Mode", subtitle: "Windows theme, accent color, transparency", target: "ms-settings:colors", action_id: 216u32 }
+        SpotlightItem { kind: .Action, title: "Taskbar Settings", subtitle: "Alignment, icons, system tray", target: "ms-settings:taskbar", action_id: 217u32 }
+        SpotlightItem { kind: .Action, title: "Lock Screen", subtitle: "Wallpaper and lock screen status", target: "ms-settings:lockscreen", action_id: 218u32 }
+        SpotlightItem { kind: .Action, title: "Installed Apps", subtitle: "Uninstall, repair, or manage programs", target: "ms-settings:appsfeatures", action_id: 219u32 }
+        SpotlightItem { kind: .Action, title: "Default Apps", subtitle: "Default browser, mail, file associations", target: "ms-settings:defaultapps", action_id: 220u32 }
+        SpotlightItem { kind: .Action, title: "Startup Apps", subtitle: "Programs that launch on login", target: "ms-settings:startupapps", action_id: 221u32 }
+        SpotlightItem { kind: .Action, title: "Accounts", subtitle: "Microsoft account, sign-in options, PIN", target: "ms-settings:yourinfo", action_id: 222u32 }
+        SpotlightItem { kind: .Action, title: "Sign-in Options", subtitle: "Password, Windows Hello, PIN, fingerprint", target: "ms-settings:signinoptions", action_id: 223u32 }
+        SpotlightItem { kind: .Action, title: "Date & Time", subtitle: "Time zone, clock sync, format", target: "ms-settings:dateandtime", action_id: 224u32 }
+        SpotlightItem { kind: .Action, title: "Language & Region", subtitle: "Display language, keyboard region", target: "ms-settings:regionlanguage", action_id: 225u32 }
+        SpotlightItem { kind: .Action, title: "Privacy & Security", subtitle: "Permissions and Windows Security", target: "ms-settings:privacy", action_id: 226u32 }
+        SpotlightItem { kind: .Action, title: "Microphone Privacy", subtitle: "Apps allowed to use microphone", target: "ms-settings:privacy-microphone", action_id: 227u32 }
+        SpotlightItem { kind: .Action, title: "Camera Privacy", subtitle: "Apps allowed to use webcam", target: "ms-settings:privacy-webcam", action_id: 228u32 }
+        SpotlightItem { kind: .Action, title: "Windows Security", subtitle: "Defender antivirus and firewall", target: "ms-settings:windowsdefender", action_id: 229u32 }
+        SpotlightItem { kind: .Action, title: "Windows Update", subtitle: "Check for OS updates and restart", target: "ms-settings:windowsupdate", action_id: 230u32 }
+        SpotlightItem { kind: .Action, title: "Accessibility", subtitle: "Contrast, magnifier, narrator, captions", target: "ms-settings:easeofaccess-display", action_id: 231u32 }
+        SpotlightItem { kind: .Action, title: "About This PC", subtitle: "Specs, RAM, Windows version, rename", target: "ms-settings:about", action_id: 232u32 }
+        SpotlightItem { kind: .Action, title: "Developer Settings", subtitle: "Developer mode and sudo options", target: "ms-settings:developers", action_id: 233u32 }
+        SpotlightItem { kind: .Action, title: "Environment Variables", subtitle: "System properties and PATH", target: "ms-settings:about", action_id: 234u32 }
+        SpotlightItem { kind: .Action, title: "Control Panel", subtitle: "Classic Windows Control Panel", target: "control.exe", action_id: 235u32 }
+    ]
+}
+
+pub fn sample_apps() -> Vec<AppEntry> {
+    [
+        AppEntry { name: "Visual Studio Code", path: "C:\\Users\\Demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe" }
+        AppEntry { name: "Google Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" }
+        AppEntry { name: "Windows Terminal", path: "wt.exe" }
+        AppEntry { name: "Notepad", path: "notepad.exe" }
+        AppEntry { name: "Calculator", path: "calc.exe" }
+        AppEntry { name: "Spotify", path: "spotify.exe" }
+        AppEntry { name: "Discord", path: "discord.exe" }
+        AppEntry { name: "Obsidian", path: "obsidian.exe" }
+    ]
+}
+
+priv fn url_encode_query(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if is_unreserved {
+            let chunk = s[i..i + 1u64]
+            out.push(chunk)
+        } else if b == 32u8 {
+            out.push("+")
+        } else {
+            let hex = "0123456789ABCDEF"
+            let hi = (b >> 4u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+pub fn build_spotlight_results(
+    query: str,
+    apps: [AppEntry],
+    files: [AppEntry],
+    max_items: u64,
+) -> Vec<SpotlightItem> {
+    let q = query.trim()
+    let results: Vec<SpotlightItem> = []
+
+    // 1. Empty query: show top quick actions + first few apps for instant keyboard use.
+    if q.is_empty() {
+        let acts = builtin_actions()
+        for i in 0..acts.len() {
+            if results.len() >= max_items { break }
+            let a = acts[i]
+            results.push(SpotlightItem {
+                kind: a.kind
+                title: a.title.clone()
+                subtitle: a.subtitle.clone()
+                target: a.target.clone()
+                action_id: a.action_id
+                score: 100i32 - i.to_i32()
+            })
+        }
+        return results
+    }
+
+    // 2. Explicit web prefixes ("g ", "gh ", "yt ").
+    let low = std.text.ascii_lower_str(q)
+    if low.starts_with("gh ") && q.len() > 3u64 {
+        let term = q[3..q.len()].trim()
+        results.push(SpotlightItem {
+            kind: .Web
+            title: "Search GitHub for \"$term\""
+            subtitle: "github.com/search"
+            target: "https://github.com/search?q=${url_encode_query(term)}"
+            score: 1200i32
+        })
+        return results
+    }
+    if low.starts_with("yt ") && q.len() > 3u64 {
+        let term = q[3..q.len()].trim()
+        results.push(SpotlightItem {
+            kind: .Web
+            title: "Search YouTube for \"$term\""
+            subtitle: "youtube.com/results"
+            target: "https://www.youtube.com/results?search_query=${url_encode_query(term)}"
+            score: 1200i32
+        })
+        return results
+    }
+    if low.starts_with("g ") && q.len() > 2u64 {
+        let term = q[2..q.len()].trim()
+        results.push(SpotlightItem {
+            kind: .Web
+            title: "Search Google for \"$term\""
+            subtitle: "google.com/search"
+            target: "https://www.google.com/search?q=${url_encode_query(term)}"
+            score: 1200i32
+        })
+        return results
+    }
+
+    // 3. Live calculator always ranks #1 when the expression parses cleanly.
+    if eval_calc(q) is .Some(val) {
+        results.push(SpotlightItem {
+            kind: .Calc
+            title: "= $val"
+            subtitle: "Copy result of \"$q\" to clipboard"
+            target: val
+            score: 2000i32
+        })
+    }
+
+    // 4. Installed Start Menu apps.
+    for a in apps {
+        let s = fuzzy_score(q, a.name)
+        if s > 0i32 {
+            results.push(SpotlightItem {
+                kind: .App
+                title: a.name.clone()
+                subtitle: a.path.clone()
+                target: a.path.clone()
+                score: s + 40i32
+            })
+        }
+    }
+
+    // 5. Built-in Windows Quick Actions & internal ms-settings pages.
+    let q_norm = strip_seps(q)
+    for act in builtin_actions() {
+        let s1_raw = fuzzy_score(q, act.title)
+        let s1_norm = if q_norm.len() >= 2u64 { fuzzy_score(q_norm, strip_seps(act.title)) } else { 0i32 }
+        let s1 = if s1_raw >= s1_norm { s1_raw } else { s1_norm }
+        let s2 = fuzzy_score(q, act.subtitle) - 60i32
+        let s = if s1 >= s2 { s1 } else { s2 }
+        if s > 0i32 {
+            // Keep matching Windows Settings pages (e.g. Wi-Fi Settings) and Clipboard History ahead of deep library folders.
+            let is_clip = act.action_id == 102u32 && (q_norm == "cb" || q_norm == "clip" || s1 >= 800i32)
+            let boost = if is_clip { 260i32 } else if act.action_id >= 200u32 && s1 >= 800i32 { 210i32 } else if act.action_id == 3u32 && s1 >= 800i32 { 220i32 } else { 25i32 }
+            let eff_s = if is_clip && s < 800i32 { 850i32 } else { s }
+            results.push(SpotlightItem {
+                kind: act.kind
+                title: act.title.clone()
+                subtitle: act.subtitle.clone()
+                target: act.target.clone()
+                action_id: act.action_id
+                score: eff_s + boost
+            })
+        }
+    }
+
+    // 6. User files & folders — already multi-token AND-matched & ranked in C across all roots.
+    for fi in 0..files.len() {
+        let f = files[fi]
+        let s_name = fuzzy_score(q, f.name)
+        let rank_bonus = 60i32 - fi.to_i32()
+        let score = if s_name > 0i32 { s_name + 15i32 } else { 420i32 + rank_bonus }
+        results.push(SpotlightItem {
+            kind: .File
+            title: f.name.clone()
+            subtitle: f.path.clone()
+            target: f.path.clone()
+            score
+        })
+    }
+
+    results.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+
+    // Cap list and append Google fallback when helpful.
+    let trimmed: Vec<SpotlightItem> = []
+    let limit = if max_items > 1u64 { max_items - 1u64 } else { max_items }
+    for i in 0..results.len() {
+        if trimmed.len() >= limit { break }
+        let r = results[i]
+        trimmed.push(SpotlightItem {
+            kind: r.kind
+            title: r.title.clone()
+            subtitle: r.subtitle.clone()
+            target: r.target.clone()
+            action_id: r.action_id
+            score: r.score
+        })
+    }
+    if trimmed.len() < max_items {
+        trimmed.push(SpotlightItem {
+            kind: .Web
+            title: "Search Google for \"$q\""
+            subtitle: "Google Search"
+            target: "https://www.google.com/search?q=${url_encode_query(q)}"
+            score: -10i32
+        })
+    }
+    trimmed
+}
+
+pub extern service LauncherSys {
+    @target(os = "windows", os = "linux", os = "macos")
+    fn apps_list(mut out_buf: [u8], mut out_len: u64) -> i32 = "blood_winui_apps_list"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn files_list(query: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "blood_winui_files_list"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn shell_open(target: [u8]) -> i32 = "blood_winui_shell_open"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_set_visible(hwnd: u64, visible: u32) -> i32 = "blood_winui_window_set_visible"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_center(hwnd: u64, width: i32, height: i32, top_pct: u32) -> i32 = "blood_winui_window_center"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_set_height(hwnd: u64, width: i32, height: i32) -> i32 = "blood_winui_window_set_height"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_set_cursor_zones(hwnd: u64, search_h_pt: i32, list_top_pt: i32, row_h_pt: i32, row_count: u32) -> i32 = "blood_winui_window_set_cursor_zones"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_get_hovered_row(mut out_row: i32) -> i32 = "blood_winui_window_get_hovered_row"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_take_visibility(hwnd: u64, mut out_visible: u32, mut out_just_shown: u32) -> i32 = "blood_winui_window_take_visibility_event"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_register_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32, panel_w: i32, panel_h: i32) -> i32 = "blood_winui_window_register_hotkey"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn window_trim_memory() -> i32 = "blood_winui_window_trim_memory"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn hide_console() -> i32 = "blood_winui_hide_console"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn extract_icon_rgba(path: [u8], size: u32, mut out_rgba: [u8]) -> i32 = "blood_winui_extract_icon_rgba"
+
+    @target(os = "windows", os = "linux", os = "macos")
+    fn system_action(action_id: u32) -> i32 = "blood_winui_system_action"
+}
+
+pub service Launcher {
+    fn index_apps() -> Vec<AppEntry> fails { LaunchError }
+    fn search_files(query: str) -> Vec<AppEntry> fails { LaunchError }
+    fn open_target(target: str) fails { LaunchError }
+    fn run_system_action(action_id: u32) fails { LaunchError }
+    fn set_visible(hwnd: u64, visible: bool) fails { LaunchError }
+    fn center_panel(hwnd: u64, w: i32, h: i32, top_pct: u32) fails { LaunchError }
+    fn set_panel_size(hwnd: u64, w: i32, h: i32) fails { LaunchError }
+    fn set_cursor_zones(hwnd: u64, search_h_pt: i32, list_top_pt: i32, row_h_pt: i32, row_count: u32) fails { LaunchError }
+    fn hovered_row() -> i32 fails { LaunchError }
+    fn take_visibility(hwnd: u64) -> (bool, bool) fails { LaunchError }
+    fn register_panel_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32, panel_w: i32, panel_h: i32) fails { LaunchError }
+    fn trim_memory() fails { LaunchError }
+    fn hide_console() fails { LaunchError }
+    fn extract_icon_rgba(path: str, size: u32) -> Vec<u8> fails { LaunchError }
+}
+
+priv fn launch_status(rc: i32, ctx: str) fails { LaunchError } {
+    if rc == LAUNCH_OK { return }
+    if rc == LAUNCH_ERR_UNSUPPORTED {
+        fail LaunchError { message: "$ctx requires Windows", unsupported: true }
+    }
+    fail LaunchError { message: "$ctx failed (code $rc)" }
+}
+
+pub layer Launcher.Live: Launcher needs { LauncherSys } {
+    fn index_apps() -> Vec<AppEntry> fails { LaunchError } {
+        let probe: Vec<u8> = []
+        let needed: u64 = 0u64
+        let rc = LauncherSys.apps_list(mut probe.items.slice_mut(0u64, 0u64), mut needed)
+        if rc == LAUNCH_ERR_UNSUPPORTED {
+            fail LaunchError { message: "App indexing requires Windows", unsupported: true }
+        }
+        if rc == LAUNCH_OK && needed == 0u64 { return [] }
+        let buf = Vec.filled<u8>(needed + 512u64, 0u8)
+        let actual: u64 = 0u64
+        let rc2 = LauncherSys.apps_list(mut buf.items.slice_mut(0u64, buf.len()), mut actual)
+        if rc2 != LAUNCH_OK && rc2 != LAUNCH_EMPTY {
+            fail LaunchError { message: "Failed to index Start Menu apps (code $rc2)" }
+        }
+        let used = buf.slice(0u64, actual)
+        let text = std.text.from_utf8(used) catch {
+            Malformed { .. } => fail LaunchError { message: "Invalid UTF-8 in app index" }
+        }
+        parse_tsv_pairs(text)
+    }
+
+    fn search_files(query: str) -> Vec<AppEntry> fails { LaunchError } {
+        let q = query.trim()
+        if q.len() < 2u64 { return [] }
+        let q_bytes = std.bytes.of_str(q)
+        let probe: Vec<u8> = []
+        let needed: u64 = 0u64
+        let rc = LauncherSys.files_list(q_bytes, mut probe.items.slice_mut(0u64, 0u64), mut needed)
+        if rc == LAUNCH_ERR_UNSUPPORTED {
+            fail LaunchError { message: "File search requires Windows", unsupported: true }
+        }
+        if rc == LAUNCH_OK && needed == 0u64 { return [] }
+        let buf = Vec.filled<u8>(needed + 512u64, 0u8)
+        let actual: u64 = 0u64
+        let rc2 = LauncherSys.files_list(q_bytes, mut buf.items.slice_mut(0u64, buf.len()), mut actual)
+        if rc2 != LAUNCH_OK && rc2 != LAUNCH_EMPTY {
+            fail LaunchError { message: "Failed to search user files (code $rc2)" }
+        }
+        let used = buf.slice(0u64, actual)
+        let text = std.text.from_utf8(used) catch {
+            Malformed { .. } => fail LaunchError { message: "Invalid UTF-8 in file list" }
+        }
+        parse_file_pairs(text)
+    }
+
+    fn open_target(target: str) fails { LaunchError } {
+        let rc = LauncherSys.shell_open(std.bytes.of_str(target))
+        launch_status(rc, "shell_open")?
+    }
+
+    fn run_system_action(action_id: u32) fails { LaunchError } {
+        let rc = LauncherSys.system_action(action_id)
+        launch_status(rc, "system_action")?
+    }
+
+    fn set_visible(hwnd: u64, visible: bool) fails { LaunchError } {
+        let rc = LauncherSys.window_set_visible(hwnd, if visible { 1u32 } else { 0u32 })
+        launch_status(rc, "window_set_visible")?
+    }
+
+    fn center_panel(hwnd: u64, w: i32, h: i32, top_pct: u32) fails { LaunchError } {
+        let rc = LauncherSys.window_center(hwnd, w, h, top_pct)
+        launch_status(rc, "window_center")?
+    }
+
+    fn set_panel_size(hwnd: u64, w: i32, h: i32) fails { LaunchError } {
+        let rc = LauncherSys.window_set_height(hwnd, w, h)
+        launch_status(rc, "window_set_height")?
+    }
+
+    fn set_cursor_zones(hwnd: u64, search_h_pt: i32, list_top_pt: i32, row_h_pt: i32, row_count: u32) fails { LaunchError } {
+        let rc = LauncherSys.window_set_cursor_zones(hwnd, search_h_pt, list_top_pt, row_h_pt, row_count)
+        launch_status(rc, "window_set_cursor_zones")?
+    }
+
+    fn hovered_row() -> i32 fails { LaunchError } {
+        let row: i32 = -1i32
+        let rc = LauncherSys.window_get_hovered_row(mut row)
+        launch_status(rc, "window_get_hovered_row")?
+        row
+    }
+
+    fn take_visibility(hwnd: u64) -> (bool, bool) fails { LaunchError } {
+        let vis: u32 = 1u32
+        let shown: u32 = 0u32
+        let rc = LauncherSys.window_take_visibility(hwnd, mut vis, mut shown)
+        launch_status(rc, "window_take_visibility")?
+        (vis != 0u32, shown != 0u32)
+    }
+
+    fn register_panel_hotkey(hwnd: u64, id: u32, vk: u32, mods: u32, panel_w: i32, panel_h: i32) fails { LaunchError } {
+        let rc = LauncherSys.window_register_hotkey(hwnd, id, vk, mods, panel_w, panel_h)
+        launch_status(rc, "window_register_hotkey")?
+    }
+
+    fn trim_memory() fails { LaunchError } {
+        let rc = LauncherSys.window_trim_memory()
+        launch_status(rc, "window_trim_memory")?
+    }
+
+    fn hide_console() fails { LaunchError } {
+        let rc = LauncherSys.hide_console()
+        launch_status(rc, "hide_console")?
+    }
+
+    fn extract_icon_rgba(path: str, size: u32) -> Vec<u8> fails { LaunchError } {
+        let need = size.to_u64() * size.to_u64() * 4u64
+        let buf = Vec.filled<u8>(need, 0u8)
+        let rc = LauncherSys.extract_icon_rgba(std.bytes.of_str(path), size, mut buf.items.slice_mut(0u64, need))
+        launch_status(rc, "extract_icon_rgba")?
+        buf
+    }
+}
+
+pub struct LauncherMemoryState {
+    pub apps: Vec<AppEntry> = sample_apps()
+    pub opened: Vec<str> = []
+    pub actions: Vec<u32> = []
+    pub visible: bool = true
+    pub centered: bool = false
+}
+
+pub service LauncherCtrl {
+    fn last_opened() -> Option<str>
+    fn last_action() -> Option<u32>
+    fn is_visible() -> bool
+    fn was_centered() -> bool
+}
+
+pub layer Launcher.Memory: Launcher, LauncherCtrl {
+    let state: Shared<Mutex<LauncherMemoryState>> = Shared.new_mutex(LauncherMemoryState {})
+
+    fn index_apps() -> Vec<AppEntry> fails { LaunchError } {
+        state.with_mutex { mut st =>
+            let out: Vec<AppEntry> = []
+            for a in st.apps {
+                out.push(AppEntry { name: a.name.clone(), path: a.path.clone() })
+            }
+            out
+        }
+    }
+
+    fn search_files(_query: str) -> Vec<AppEntry> fails { LaunchError } {
+        []
+    }
+
+    fn open_target(target: str) fails { LaunchError } {
+        state.with_mutex { mut st => st.opened.push(target.clone()) }
+    }
+
+    fn run_system_action(action_id: u32) fails { LaunchError } {
+        state.with_mutex { mut st => st.actions.push(action_id) }
+    }
+
+    fn set_visible(_hwnd: u64, visible: bool) fails { LaunchError } {
+        state.with_mutex { mut st => st.visible = visible }
+    }
+
+    fn center_panel(_hwnd: u64, _w: i32, _h: i32, _top_pct: u32) fails { LaunchError } {
+        state.with_mutex { mut st => st.centered = true }
+    }
+
+    fn set_panel_size(_hwnd: u64, _w: i32, _h: i32) fails { LaunchError } { () }
+    fn set_cursor_zones(_hwnd: u64, _search_h_pt: i32, _list_top_pt: i32, _row_h_pt: i32, _row_count: u32) fails { LaunchError } { () }
+    fn hovered_row() -> i32 fails { LaunchError } { -1i32 }
+    fn take_visibility(_hwnd: u64) -> (bool, bool) fails { LaunchError } { (true, false) }
+    fn register_panel_hotkey(_hwnd: u64, _id: u32, _vk: u32, _mods: u32, _panel_w: i32, _panel_h: i32) fails { LaunchError } { () }
+    fn trim_memory() fails { LaunchError } { () }
+    fn hide_console() fails { LaunchError } { () }
+    fn extract_icon_rgba(_path: str, _size: u32) -> Vec<u8> fails { LaunchError } { [] }
+
+    fn last_opened() -> Option<str> {
+        state.with_mutex { mut st =>
+            if st.opened.is_empty() { return .None }
+            .Some(st.opened[st.opened.len() - 1u64].clone())
+        }
+    }
+
+    fn last_action() -> Option<u32> {
+        state.with_mutex { mut st =>
+            if st.actions.is_empty() { return .None }
+            .Some(st.actions[st.actions.len() - 1u64])
+        }
+    }
+
+    fn is_visible() -> bool { state.with_mutex { mut st => st.visible } }
+    fn was_centered() -> bool { state.with_mutex { mut st => st.centered } }
+}
