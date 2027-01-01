@@ -4,14 +4,11 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path (Get-Location) "build/bench-$Label"
 if ($Native -and ($Trace -or $Compact)) { throw "Native and GPU modes are mutually exclusive" }
 if (!$Reuse) {
-    New-Item -ItemType Directory -Path "$dir/win" -Force | Out-Null
     if (!$Compact -and !$Trace -and (Test-Path "$dir/workspace.blood")) { throw "Choose a different label for the stock build" }
-    Copy-Item *.blood $dir
-    if (!$Native) { Copy-Item gpu/*.blood $dir }
+    & "$PSScriptRoot/../tools/stage-sources.ps1" -Dir $dir -Native:$Native
     if (!$Compact -and !$Trace) {
         if ($Native) { Copy-Item package.lock $dir } else { Copy-Item gpu/package.lock $dir }
     }
-    Copy-Item win/* "$dir/win"
     Add-Content "$dir/win/winui_abi.h" "`nuint64_t blood_winui_sample(uint64_t phase, uint64_t icons);"
     Add-Content "$dir/win/winui_win.c" @'
 
@@ -129,7 +126,7 @@ if step == 0u64 {
 '@) | Set-Content "$dir/renderer.blood"
     }
 }
-if (($Compact -or $Trace) -and !$Reuse) { & "$PSScriptRoot/compact-ui.ps1" -Dir $dir -Trace:$Trace }
+if (($Compact -or $Trace) -and !$Reuse) { & "$PSScriptRoot/../tools/compact-ui.ps1" -Dir $dir -Trace:$Trace }
 Push-Location $dir
 try {
     if (!$Reuse) {
