@@ -114,3 +114,7 @@ blood build --release --opt 3 --lto thin bloodlight.main -o build/bloodlight.exe
 | [`benchmarks/`](benchmarks/README.md) | Benchmark runners, methodology, and recorded CSV results |
 
 `winui_win.c` owns the Windows host and includes `native_panel.inc`, `clipboard_history.inc`, `start_menu.inc`, `file_index.inc`, and `shell_icons.inc` in one translation unit. Keep exported declarations in `win/winui_abi.h` and matching portable stubs in `win/winui_stub.c`.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Copyright (c) 2027 saireddy.
