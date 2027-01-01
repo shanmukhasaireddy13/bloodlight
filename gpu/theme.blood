@@ -1,21 +1,6 @@
-﻿/// Pure neutral graphite macOS Spotlight design tokens (zero neon, zero hue-tinted surfaces).
+/// Pure neutral graphite macOS Spotlight design tokens (zero neon, zero hue-tinted surfaces).
 /// Real full-color OS application icons carry the color; chrome stays calm and exact.
 namespace bloodlight
-
-@derive(Copy, Eq)
-pub enum ThemeMode {
-    Dark
-    Light
-}
-
-@derive(Copy, Eq)
-pub enum Tone {
-    Neutral
-    Accent
-    Success
-    Warning
-    Danger
-}
 
 pub struct Theme {
     pub mode: ThemeMode

@@ -19,6 +19,21 @@ extern "C" {
 #define WINUI_ERR_FAILED      (-3)
 #define WINUI_ERR_NOT_FOUND   (-4)
 #define WINUI_ERR_ACCESS      (-5)
+#define WINUI_ERR_HISTORY_OFF (-6)
+
+// One panel per process. Calls and the window pump stay on the UI thread.
+uint64_t blood_winui_panel_open(void);
+int32_t blood_winui_panel_next(void);
+uint64_t blood_winui_panel_read(uint8_t *out, size_t cap);
+int32_t blood_winui_panel_begin(const uint8_t *query, size_t n, const uint8_t *lens, size_t ln,
+                                uint32_t flags, uint32_t accent);
+int32_t blood_winui_panel_icon(uint32_t id, const uint8_t *pixels, size_t len);
+int32_t blood_winui_panel_row(int32_t top, uint32_t flags, const uint8_t *title, size_t tn,
+                              const uint8_t *sub, size_t sn, const uint8_t *glyph, size_t gn,
+                              uint32_t id);
+int32_t blood_winui_panel_present(void);
+int32_t blood_winui_panel_focus(void);
+int32_t blood_winui_panel_close(void);
 
 // Tray event kinds returned by blood_winui_tray_poll.
 #define WINUI_TRAY_NONE         0u

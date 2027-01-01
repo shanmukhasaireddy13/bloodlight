@@ -1,0 +1,17 @@
+namespace bloodlight
+
+test "headless spotlight renders empty, calculator, and web states cleanly" {
+    let scene = ui.Scene.new<SpotlightMsg>(680.0, 440.0)
+    let sh = ui.FakeShell {}
+    let s = SpotlightState.initial()
+    let queries = ["", "25 * 40", "vsc", "gh blood"]
+    let frames: u64 = 0u64
+    for q in queries {
+        s.query = q.clone()
+        s.results = build_spotlight_results(s.query, s.apps, [], 9u64)
+        scene.invalidate()
+        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_spotlight)
+        frames += 1u64
+    }
+    assert frames == 4u64
+}

@@ -1,0 +1,8 @@
+/// Optional Direct3D renderer for comparisons and fallback.
+namespace bloodlight
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, ui.WindowHost, LauncherSys, Launcher.Live, TraySys, Tray.Live, ChromeSys, Chrome.Live } {
+        run_spotlight_app()
+    }
+}

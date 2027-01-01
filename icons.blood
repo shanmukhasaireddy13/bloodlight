@@ -1,0 +1,70 @@
+namespace bloodlight
+
+priv const ICON_PX: u32 = 48u32
+priv const ICON_LIMIT: u64 = 128u64
+
+/// Slot index + 1 is the renderer image ID. Many paths can share one image.
+pub struct IconSlot {
+    pub pixels: Vec<u8>
+    pub touched: u64
+}
+
+pub fn icon_slot(slots: [IconSlot], rgba: [u8]) -> u64 {
+    let oldest = 0u64
+    for i in 0..slots.len() {
+        if std.bytes.cmp(slots[i].pixels, rgba) == .Equal { return i }
+        if slots[i].touched < slots[oldest].touched { oldest = i }
+    }
+    if slots.len() < ICON_LIMIT { slots.len() } else { oldest }
+}
+
+/// The native renderer draws directly from these pixels. Only GPU hosts need an upload.
+pub fn cache_visible_icons(mut s: SpotlightState, upload: |u64, [u8], bool| -> bool) needs { Launcher } {
+    if s.results.is_empty() { return }
+    // Leave space for the entire visible batch. Pixel slots remain reusable.
+    if s.icon_ids.len() + s.results.len() > 2048u64 { s.icon_ids = Map.new() }
+    if s.icon_missing.len() + s.results.len() > 256u64 { s.icon_missing = Set.new() }
+    s.icon_turn += 1u64
+    // Pin every visible hit before assigning slots for misses.
+    for i in 0..s.results.len() {
+        if s.icon_ids.lookup(s.results[i].target) is .Some(id) {
+            s.icon_slots[id.to_u64() - 1u64].touched = s.icon_turn
+        }
+    }
+    for i in 0..s.results.len() {
+        let kind = s.results[i].kind
+        if kind != .App && kind != .File { continue }
+        if s.icon_ids.contains(s.results[i].target) || s.icon_missing.contains(s.results[i].target) { continue }
+        let path = s.results[i].target.clone()
+        let rgba = Launcher.extract_icon_rgba(path, ICON_PX) catch {
+            LaunchError { .. } => {
+                let _ = s.icon_missing.insert(move path)
+                continue
+            }
+        }
+        let px = ICON_PX.to_u64()
+        if rgba.len() != px * px * 4u64 {
+            let _ = s.icon_missing.insert(move path)
+            continue
+        }
+        let slot = icon_slot(s.icon_slots, rgba)
+        let id = (slot + 1u64).to_u32()
+        if slot < s.icon_slots.len() {
+            if std.bytes.cmp(s.icon_slots[slot].pixels, rgba) == .Equal {
+                s.icon_slots[slot].touched = s.icon_turn
+                s.icon_ids.insert(move path, id)
+                continue
+            }
+            s.icon_ids.retain { _key, value => value != id }
+            s.icon_slots[slot].pixels = []
+        }
+        if !upload(id.to_u64(), rgba, slot < s.icon_slots.len()) {
+            let _ = s.icon_missing.insert(move path)
+            continue
+        }
+        let entry = IconSlot { pixels: move rgba, touched: s.icon_turn }
+        if slot == s.icon_slots.len() { s.icon_slots.push(move entry) }
+        else { s.icon_slots[slot] = move entry }
+        s.icon_ids.insert(move path, id)
+    }
+}

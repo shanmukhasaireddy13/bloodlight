@@ -178,3 +178,21 @@ int32_t blood_winui_system_action(uint32_t action_id) {
     (void)action_id;
     return WINUI_ERR_UNSUPPORTED;
 }
+
+uint64_t blood_winui_panel_open(void) { return 0; }
+int32_t blood_winui_panel_next(void) { return 0; }
+uint64_t blood_winui_panel_read(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+int32_t blood_winui_panel_begin(const uint8_t *q, size_t n, const uint8_t *l, size_t ln, uint32_t f, uint32_t a) {
+    (void)q; (void)n; (void)l; (void)ln; (void)f; (void)a; return WINUI_ERR_UNSUPPORTED;
+}
+int32_t blood_winui_panel_icon(uint32_t id, const uint8_t *p, size_t n) {
+    (void)id; (void)p; (void)n; return WINUI_ERR_UNSUPPORTED;
+}
+int32_t blood_winui_panel_row(int32_t y, uint32_t f, const uint8_t *t, size_t tn, const uint8_t *s,
+                             size_t sn, const uint8_t *g, size_t gn, uint32_t id) {
+    (void)y; (void)f; (void)t; (void)tn; (void)s; (void)sn; (void)g; (void)gn; (void)id;
+    return WINUI_ERR_UNSUPPORTED;
+}
+int32_t blood_winui_panel_present(void) { return WINUI_ERR_UNSUPPORTED; }
+int32_t blood_winui_panel_focus(void) { return WINUI_ERR_UNSUPPORTED; }
+int32_t blood_winui_panel_close(void) { return WINUI_ERR_UNSUPPORTED; }

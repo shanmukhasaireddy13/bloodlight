@@ -2,24 +2,23 @@
 /// instant `Alt+Space` global hotkey (`WM_HOTKEY`), single-bar collapse, and memory trimming.
 namespace bloodlight
 
-priv const SPOTLIGHT_W: f32 = 680.0
-priv const SPOTLIGHT_BAR_H: i32 = 60i32
-priv const SPOTLIGHT_LIST_TOP: i32 = 69i32
-priv const SPOTLIGHT_ROW_H: i32 = 44i32
-priv const SPOTLIGHT_MAX_RESULTS: u64 = 8u64
-priv const HOTKEY_TOGGLE_ID: u32 = 1u32
+pub const SPOTLIGHT_W: f32 = 680.0
+pub const SPOTLIGHT_BAR_H: i32 = 60i32
+pub const SPOTLIGHT_LIST_TOP: i32 = 69i32
+pub const SPOTLIGHT_ROW_H: i32 = 44i32
+pub const SPOTLIGHT_MAX_RESULTS: u64 = 8u64
+pub const HOTKEY_TOGGLE_ID: u32 = 1u32
 priv const HOTKEY_CLIP_ID: u32 = 2u32
-priv const ICON_PX: u32 = 48u32
 
 // Authentic Segoe Fluent Icons (built into Windows 11; falls back to Segoe MDL2 Assets on Win10).
-priv fn glyph_search() -> str { "\u{E721}" }
-priv fn glyph_clipboard() -> str { "\u{E77F}" }
-priv fn glyph_calc() -> str { "\u{E8EF}" }
-priv fn glyph_web() -> str { "\u{E774}" }
-priv fn glyph_app_fallback() -> str { "\u{E71D}" }
-priv fn glyph_file_fallback() -> str { "\u{E8A5}" }
+pub fn glyph_search() -> str { "\u{E721}" }
+pub fn glyph_clipboard() -> str { "\u{E77F}" }
+pub fn glyph_calc() -> str { "\u{E8EF}" }
+pub fn glyph_web() -> str { "\u{E774}" }
+pub fn glyph_app_fallback() -> str { "\u{E71D}" }
+pub fn glyph_file_fallback() -> str { "\u{E8A5}" }
 
-priv fn action_glyph(action_id: u32) -> str {
+pub fn action_glyph(action_id: u32) -> str {
     match action_id {
         1u32 => "\u{E72E}"   // Lock
         2u32 => "\u{E74D}"   // Recycle Bin
@@ -113,8 +112,12 @@ pub struct SpotlightState {
     pub theme_mode: ThemeMode = .Dark
     pub accent_rgb: u32 = 0x0A84FFu32
     pub apps: Vec<AppEntry> = []
+    pub search_buffer: Vec<u8> = []
     pub files: Vec<AppEntry> = []
     pub clip_items: Vec<ClipEntry> = []
+    pub clip_offset: u64 = 0u64
+    pub clip_count: u64 = 0u64
+    pub clip_notice: str = ""
     pub clip_opened_direct: bool = false
     pub results: Vec<SpotlightItem> = []
     pub status: str = ""
@@ -123,7 +126,8 @@ pub struct SpotlightState {
     pub using_sample_apps: bool = false
     pub icon_ids: Map<str, u32> = Map.new()
     pub icon_missing: Set<str> = Set.new()
-    pub next_icon_id: u32 = 1u32
+    pub icon_slots: Vec<IconSlot> = []
+    pub icon_turn: u64 = 0u64
 }
 
 pub fn SpotlightState.initial() -> SpotlightState {
@@ -134,8 +138,21 @@ pub fn SpotlightState.initial() -> SpotlightState {
     }
 }
 
-pub fn SpotlightState.theme(s: SpotlightState) -> Theme {
-    Theme.for_mode(s.theme_mode).with_accent_rgb(s.accent_rgb)
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+/// Effects of one state update. Each tray event dispatches at most one follow-up.
+pub struct PanelCommands {
+    pub focus: bool = false
+    pub quit: bool = false
+    pub pending: Option<SpotlightMsg> = .None
+}
+
+pub fn PanelCommands.send(mut c: PanelCommands, move msg: SpotlightMsg) {
+    c.pending = .Some(move msg)
 }
 
 pub fn spotlight_target_height(s: SpotlightState) -> i32 {
@@ -157,14 +174,40 @@ priv fn format_clip_age(age_secs: u64) -> str {
     "${hrs}h ago"
 }
 
-priv fn build_clipboard_results(query: str, items: [ClipEntry]) -> Vec<SpotlightItem> {
+priv fn load_clipboard(mut s: SpotlightState) needs { Chrome } {
+    s.clip_notice = ""
+    s.clip_offset = 0u64
+    let items = Chrome.list_clipboard_history() catch {
+        ChromeError { message, .. } => {
+            s.clip_notice = move message
+            []
+        }
+    }
+    s.clip_items = move items
+}
+
+priv fn leave_clipboard(mut s: SpotlightState) {
+    s.mode = .Search
+    s.clip_items = []
+    s.clip_offset = 0u64
+    s.clip_count = 0u64
+    s.clip_notice = ""
+    s.clip_opened_direct = false
+    s.selected = 0u64
+    s.query = ""
+    s.results = []
+}
+
+priv fn build_clipboard_results(query: str, items: [ClipEntry], offset: u64, notice: str) -> (Vec<SpotlightItem>, u64) {
     let q = std.text.ascii_lower_str(query.trim())
     let out: Vec<SpotlightItem> = []
+    let count = 0u64
     for e in items {
-        if out.len() >= SPOTLIGHT_MAX_RESULTS { break }
         if !q.is_empty() && !std.text.ascii_lower_str(e.preview).contains(q) { continue }
+        count += 1u64
+        if count <= offset || out.len() >= SPOTLIGHT_MAX_RESULTS { continue }
         let unit = if e.chars == 1u64 { "char" } else { "chars" }
-        let meta = "${e.chars} $unit · ${format_clip_age(e.age_secs)}"
+        let meta = if e.chars == 0u64 { format_clip_age(e.age_secs) } else { "${e.chars} $unit · ${format_clip_age(e.age_secs)}" }
         out.push(SpotlightItem {
             kind: .Clip
             title: e.preview.clone()
@@ -175,16 +218,17 @@ priv fn build_clipboard_results(query: str, items: [ClipEntry]) -> Vec<Spotlight
         })
     }
     if out.is_empty() {
-        let ttl = if items.is_empty() { "Clipboard history is empty" } else { "No matching clipboard items" }
-        let sub = if items.is_empty() { "Copy any text to save it automatically" } else { "Try a different search term" }
+        let ttl = if !notice.is_empty() { notice.clone() } else if items.is_empty() { "Clipboard history is empty" } else { "No matching clipboard items" }
+        let sub = if !notice.is_empty() { "" } else if items.is_empty() { "Copy something to add it to Windows history" } else { "Try a different search term" }
         out.push(SpotlightItem { kind: .Action, title: ttl, subtitle: sub, target: "", action_id: 103u32, score: 0i32 })
     }
-    out
+    (out, count)
 }
 
 priv fn refresh_results(mut s: SpotlightState) {
     if s.mode == .Clipboard {
-        let next = build_clipboard_results(s.query, s.clip_items)
+        let (next, count) = build_clipboard_results(s.query, s.clip_items, s.clip_offset, s.clip_notice)
+        s.clip_count = count
         s.results = move next
         if s.results.is_empty() {
             s.selected = 0u64
@@ -232,7 +276,7 @@ priv fn parent_folder(path: str) -> str {
     path[0..end].clone()
 }
 
-priv fn compact_subtitle(item: SpotlightItem) -> str {
+pub fn compact_subtitle(item: SpotlightItem) -> str {
     match item.kind {
         .Clip => item.subtitle.clone()
         .Calc => item.subtitle.clone()
@@ -250,228 +294,7 @@ priv fn compact_subtitle(item: SpotlightItem) -> str {
     }
 }
 
-/// Lazily extracts & uploads REAL full-color Windows shell icons ONLY for visible rows.
-priv fn ensure_visible_icons(mut s: SpotlightState, host: u64) needs { Launcher, ui.WindowHost } {
-    if host == 0u64 || s.results.is_empty() { return }
-    for i in 0..s.results.len() {
-        let kind = s.results[i].kind
-        if kind != .App && kind != .File { continue }
-        let path = s.results[i].target.clone()
-        if s.icon_ids.contains(path) || s.icon_missing.contains(path) { continue }
-        let rgba = Launcher.extract_icon_rgba(path, ICON_PX) catch {
-            LaunchError { .. } => {
-                let _ = s.icon_missing.insert(move path)
-                continue
-            }
-        }
-        let expected = ICON_PX.to_u64() * ICON_PX.to_u64() * 4u64
-        if rgba.len() != expected {
-            let _ = s.icon_missing.insert(move path)
-            continue
-        }
-        let id = s.next_icon_id
-        let uploaded = ui.WindowHost.image(host, id.to_u64(), rgba, ICON_PX.to_u64(), ICON_PX.to_u64())
-        if uploaded != 0u64 {
-            s.next_icon_id += 1u32
-            s.icon_ids.insert(move path, id)
-        } else {
-            let _ = s.icon_missing.insert(move path)
-        }
-    }
-}
-
-priv fn divider(mut v: ui.View<SpotlightMsg>, t: Theme, key: str) {
-    let st = v.style(ui.Style.plain().with_bg(t.divider))
-    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
-}
-
-priv fn draw_leading_icon(mut v: ui.View<SpotlightMsg>, t: Theme, s: SpotlightState, item: SpotlightItem, active: bool) {
-    let icon_color = if active { t.text_on_accent } else { t.text_secondary }
-    let g_st = v.style(
-        ui.Style {
-            color: .Some(icon_color)
-            font: font_icon(17.0)
-            ..ui.Style.plain()
-        }
-    )
-    match item.kind {
-        .App => {
-            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
-                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
-            } else {
-                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.text("g", glyph_app_fallback(), g_st)
-                }
-            }
-        }
-        .File => {
-            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
-                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
-            } else {
-                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.text("g", glyph_file_fallback(), g_st)
-                }
-            }
-        }
-        .Calc => {
-            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("g", glyph_calc(), g_st)
-            }
-        }
-        .Action => {
-            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("g", action_glyph(item.action_id), g_st)
-            }
-        }
-        .Web => {
-            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("g", glyph_web(), g_st)
-            }
-        }
-        .Clip => {
-            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("g", glyph_clipboard(), g_st)
-            }
-        }
-    }
-}
-
-pub fn draw_spotlight(s: SpotlightState, mut v: ui.View<SpotlightMsg>) {
-    let t = s.theme()
-
-    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, ui.Mods {}, .ToggleVisible)
-    v.key(.Down, ui.Mods {}, .MoveSelection { delta: 1i32 })
-    v.key(.Up, ui.Mods {}, .MoveSelection { delta: -1i32 })
-    v.key(.Enter, ui.Mods {}, .RunSelected)
-    v.key(.Escape, ui.Mods {}, .EscapePressed)
-
-    let shell_st = v.style(
-        ui.Style {
-            bg: .Some(t.window_bg)
-            radius: 8.0
-            clip_children: true
-            ..ui.Style.plain()
-        }
-    )
-    let in_clip = s.mode == .Clipboard
-    let search_icon_st = v.style(
-        ui.Style {
-            color: .Some(if in_clip { t.accent } else { t.text_secondary })
-            font: font_icon(19.0)
-            ..ui.Style.plain()
-        }
-    )
-    let clear_btn_st = v.style(
-        ui.Style {
-            color: .Some(t.text_secondary)
-            font: font_caption()
-            pad: ui.Insets.xy(8.0, 4.0)
-            radius: 6.0
-            bg: .Some(t.text_primary.with_alpha(0.08))
-            ..ui.Style.plain()
-        }
-    )
-    let input_st = v.style(
-        ui.Style {
-            bg: .Some(ui.Color.clear())
-            color: .Some(t.text_primary)
-            caret_ink: .Some(if s.caret_on { t.accent } else { ui.Color.clear() })
-            font: font_search()
-            pad: ui.Insets.xy(0.0, 4.0)
-            ..ui.Style.plain()
-        }
-    )
-    let row_sel_st = v.style(
-        ui.Style {
-            bg: .Some(t.row_active_top)
-            radius: 8.0
-            squircle: true
-            pad: ui.Insets.xy(12.0, 6.0)
-            ..ui.Style.plain()
-        }
-    )
-    let row_idle_st = v.style(
-        ui.Style {
-            radius: 8.0
-            pad: ui.Insets.xy(12.0, 6.0)
-            ..ui.Style.plain()
-        }
-    )
-    let ttl_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_body_med()))
-    let ttl_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_body_med()))
-    let sub_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.76)).with_font(font_caption()))
-    let sub_idle_st = v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption()))
-    let calc_val_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_calc_hero()))
-    let calc_val_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_calc_hero()))
-    let ret_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.80)).with_font(font_caption()))
-
-    v.col("spotlight_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: shell_st }) { mut v =>
-        // Single pure macOS Spotlight search bar (60pt tall).
-        v.row("search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-            v.row("lens", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.text("g", if in_clip { glyph_clipboard() } else { glyph_search() }, search_icon_st)
-            }
-            v.field(
-                "query",
-                if in_clip { "Search clipboard history…" } else { "Spotlight Search" },
-                s.query,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: .Some(font_search()), style: input_st },
-                { move q => .SetQuery { query: move q } },
-            )
-            if in_clip && !s.clip_items.is_empty() {
-                v.row("clr_clip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: clear_btn_st }) { mut v =>
-                    v.text("lbl", "Clear", v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption())))
-                    v.on_click(.ClearClipboard)
-                }
-            }
-        }
-
-        // Results expand smoothly beneath the bar only when searching.
-        if !s.results.is_empty() {
-            divider(mut v, t, "d_top")
-            v.col("results", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
-                for i in 0..s.results.len() {
-                    let item = s.results[i]
-                    let is_sel = i == s.selected
-                    if i == 0u64 && item.kind == .Calc {
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
-                            v.row("l", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-                                draw_leading_icon(mut v, t, s, item, is_sel)
-                                v.text("expr", s.query.trim(), if is_sel { sub_sel_st } else { sub_idle_st })
-                            }
-                            v.row("r", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                                v.text("val", item.target.clone(), if is_sel { calc_val_sel_st } else { calc_val_idle_st })
-                                if is_sel { v.text("ret", "↵", ret_st) }
-                            }
-                            v.on_click(.RunIndex { idx: i })
-                        }
-                    } else {
-                        let sub = compact_subtitle(item)
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
-                            draw_leading_icon(mut v, t, s, item, is_sel)
-                            v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                                v.text("ttl", item.title.clone(), if is_sel { ttl_sel_st } else { ttl_idle_st })
-                                if !sub.is_empty() {
-                                    v.text("sub", sub, if is_sel { sub_sel_st } else { sub_idle_st })
-                                }
-                            }
-                            if is_sel {
-                                v.text("ret", "↵", ret_st)
-                            }
-                            v.on_click(.RunIndex { idx: i })
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn query_field_id() -> ui.Id {
-    ui.Id.root().child("spotlight_root").child("search_bar").child("query")
-}
-
-priv fn sync_panel_geometry_and_cursors(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
+pub fn sync_panel_geometry_and_cursors(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
     if hwnd == 0u64 { return }
     let target_h = spotlight_target_height(s)
     Launcher.set_panel_size(hwnd, SPOTLIGHT_W.to_i32(), target_h) catch {
@@ -484,12 +307,10 @@ priv fn sync_panel_geometry_and_cursors(mut s: SpotlightState, hwnd: u64) needs 
     }
 }
 
-priv fn hide_and_trim(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
+pub fn hide_and_trim(mut s: SpotlightState, hwnd: u64) needs { Launcher } {
+    if s.mode == .Clipboard { leave_clipboard(mut s) }
     s.visible = false
     Launcher.set_visible(hwnd, false) catch {
-        LaunchError { message, .. } => s.status = message
-    }
-    Launcher.trim_memory() catch {
         LaunchError { message, .. } => s.status = message
     }
 }
@@ -556,22 +377,21 @@ priv fn execute_item(
         .Clip => {
             Chrome.use_clipboard_entry(action_id, true) catch {
                 ChromeError { message, .. } => {
-                    s.status = message
+                    s.status = move message
+                    s.clip_items = []
+                    s.clip_notice = "Item unavailable. Reopen clipboard history to refresh."
+                    refresh_results(mut s)
                     return
                 }
             }
             s.visible = false
-            s.mode = .Search
-            s.clip_opened_direct = false
-            s.query = ""
+            leave_clipboard(mut s)
             s.files = []
-            s.selected = 0u64
             refresh_results(mut s)
         }
         .Action => {
             if action_id == 102u32 {
-                let items = Chrome.list_clipboard_history() catch { ChromeError { .. } => [] }
-                s.clip_items = move items
+                load_clipboard(mut s)
                 s.mode = .Clipboard
                 s.clip_opened_direct = false
                 s.query = ""
@@ -634,7 +454,7 @@ priv fn execute_item(
 pub fn update_spotlight(
     mut s: SpotlightState,
     move msg: SpotlightMsg,
-    mut cmds: ui.Cmds<SpotlightMsg>,
+    mut cmds: PanelCommands,
     hwnd: u64,
 ) needs { Launcher, Chrome, Tray } {
     match move msg {
@@ -644,6 +464,7 @@ pub fn update_spotlight(
             s.selected = 0u64
             s.caret_on = true
             if s.mode == .Clipboard {
+                s.clip_offset = 0u64
                 refresh_results(mut s)
                 sync_panel_geometry_and_cursors(mut s, hwnd)
                 return
@@ -651,7 +472,7 @@ pub fn update_spotlight(
             if should_skip_file_search(s.query) {
                 s.files = []
             } else {
-                let found_files = Launcher.search_files(s.query) catch {
+                let found_files = Launcher.search_files(s.query, mut s.search_buffer) catch {
                     LaunchError { .. } => []
                 }
                 s.files = move found_files
@@ -663,6 +484,16 @@ pub fn update_spotlight(
             if s.results.is_empty() { return }
             s.caret_on = true
             let n = s.results.len()
+            if s.mode == .Clipboard && s.clip_count > n {
+                let current = s.clip_offset + s.selected
+                let next = if delta > 0i32 { (current + 1u64) % s.clip_count }
+                    else if current == 0u64 { s.clip_count - 1u64 } else { current - 1u64 }
+                if next < s.clip_offset { s.clip_offset = next }
+                if next >= s.clip_offset + n { s.clip_offset = next + 1u64 - n }
+                s.selected = next - s.clip_offset
+                refresh_results(mut s)
+                return
+            }
             if delta > 0i32 {
                 s.selected = (s.selected + 1u64) % n
             } else if s.selected == 0u64 {
@@ -684,14 +515,13 @@ pub fn update_spotlight(
             if !s.query.is_empty() {
                 s.query = ""
                 s.files = []
+                s.clip_offset = 0u64
                 s.selected = 0u64
                 refresh_results(mut s)
                 sync_panel_geometry_and_cursors(mut s, hwnd)
             } else if s.mode == .Clipboard {
                 let was_direct = s.clip_opened_direct
-                s.mode = .Search
-                s.clip_opened_direct = false
-                s.selected = 0u64
+                leave_clipboard(mut s)
                 refresh_results(mut s)
                 sync_panel_geometry_and_cursors(mut s, hwnd)
                 if was_direct {
@@ -702,8 +532,7 @@ pub fn update_spotlight(
             }
         }
         .OpenClipboard { direct } => {
-            let items = Chrome.list_clipboard_history() catch { ChromeError { .. } => [] }
-            s.clip_items = move items
+            load_clipboard(mut s)
             s.mode = .Clipboard
             s.clip_opened_direct = direct
             s.query = ""
@@ -720,27 +549,29 @@ pub fn update_spotlight(
                 LaunchError { message, .. } => s.status = message
             }
             sync_panel_geometry_and_cursors(mut s, hwnd)
-            cmds.focus(query_field_id())
+            cmds.focus = true
         }
         .ClearClipboard => {
+            if s.mode != .Clipboard || s.clip_items.is_empty() { return }
             Chrome.clear_clipboard_history() catch {
-                ChromeError { message, .. } => s.status = message
+                ChromeError { message, .. } => {
+                    s.status = move message
+                    return
+                }
             }
-            s.clip_items = []
+            // Windows may keep pinned items, or the user may cancel.
+            load_clipboard(mut s)
             s.query = ""
             s.selected = 0u64
             refresh_results(mut s)
             sync_panel_geometry_and_cursors(mut s, hwnd)
-            cmds.focus(query_field_id())
+            cmds.focus = true
         }
         .ExitClipboard => {
-            s.mode = .Search
-            s.clip_opened_direct = false
-            s.query = ""
-            s.selected = 0u64
+            leave_clipboard(mut s)
             refresh_results(mut s)
             sync_panel_geometry_and_cursors(mut s, hwnd)
-            cmds.focus(query_field_id())
+            cmds.focus = true
         }
         .ToggleVisible => {
             if s.visible {
@@ -757,7 +588,7 @@ pub fn update_spotlight(
                     LaunchError { message, .. } => s.status = message
                 }
                 sync_panel_geometry_and_cursors(mut s, hwnd)
-                cmds.focus(query_field_id())
+                cmds.focus = true
             }
         }
         .ShowPanel => {
@@ -772,7 +603,7 @@ pub fn update_spotlight(
                 LaunchError { message, .. } => s.status = message
             }
             sync_panel_geometry_and_cursors(mut s, hwnd)
-            cmds.focus(query_field_id())
+            cmds.focus = true
         }
         .SyncVisible => {
             let was_vis = s.visible
@@ -780,18 +611,19 @@ pub fn update_spotlight(
                 LaunchError { .. } => return
             }
             s.visible = is_vis
+            if !is_vis && s.mode == .Clipboard { leave_clipboard(mut s) }
             if just_shown || (is_vis && !was_vis) {
                 s.caret_on = true
                 s.last_hover_row = -1i32
                 sync_panel_geometry_and_cursors(mut s, hwnd)
-                cmds.focus(query_field_id())
+                cmds.focus = true
             }
         }
         .FocusQuery => {
             s.visible = true
             s.caret_on = true
             s.last_hover_row = -1i32
-            cmds.focus(query_field_id())
+            cmds.focus = true
         }
         .ToggleTheme => {
             s.theme_mode = if s.theme_mode == .Dark { .Light } else { .Dark }
@@ -850,7 +682,7 @@ pub fn update_spotlight(
                         2u32 => cmds.send(.RebuildIndex)
                         3u32 => cmds.send(.ToggleTheme)
                         4u32 => cmds.send(.OpenClipboard { direct: true })
-                        9u32 => cmds.quit()
+                        9u32 => cmds.quit = true
                         _ => ()
                     }
                 }
@@ -870,13 +702,12 @@ pub fn update_spotlight(
                     TrayError { message, .. } => s.status = message
                 }
             }
-            cmds.quit()
+            cmds.quit = true
         }
     }
 }
 
-pub fn run_spotlight_app() -> u8 needs { ui.WindowHost, Launcher, Chrome, Tray } {
-    let state = SpotlightState.initial()
+pub fn prepare_spotlight(mut state: SpotlightState) needs { Launcher, Chrome, Tray } {
     // Detach console immediately so no black window sits behind Spotlight.
     Launcher.hide_console() catch {
         LaunchError { message, .. } => state.status = message
@@ -894,132 +725,53 @@ pub fn run_spotlight_app() -> u8 needs { ui.WindowHost, Launcher, Chrome, Tray }
     let rgba = make_app_icon_rgba(32u32, state.accent_rgb)
     let tray_ok = try {
         Tray.set_icon(rgba, 32u32, 32u32, "Spotlight (${state.hotkey_label})")?
-        Tray.set_menu(build_spotlight_tray_menu(state))?
+        Tray.set_menu(build_spotlight_tray_menu(state)) catch {
+            TrayError { message, .. } => state.status = message
+        }
         true
     } catch {
         TrayError { .. } => false
     }
     state.tray_enabled = tray_ok
+}
 
-    let r = ui.app.Runner.open<ui.app.Main, SpotlightMsg>()
-    defer r.close()
-    // Register native Windows 11 system icon font for crisp chrome glyphs.
-    r.font(ICON_FONT_SLOT, "Segoe Fluent Icons", 0u8)
-    // Ultra-low battery/CPU idle wait: Alt+Space wakes via WM_HOTKEY in <1ms with 0 timers.
-    r.set_idle_wait_ms(60_000u64)
-
-    let init_done = false
-    let hwnd: u64 = 0u64
-
-    while r.next(
-        mut state,
-        { st, mut sh =>
-            let kind = ui.app.WindowKind.FloatingPanel {
-                size: ui.Size.new(SPOTLIGHT_W, SPOTLIGHT_BAR_H.to_f32())
-                origin: .None
-                min: .None
-                focus: .Activating
-                ignores_mouse: false
-                close: .Hide
-                visible: true
-            }
-            let spec = ui.app.WindowSpec { kind, theme: .Dark }
-            sh.window_with(ui.app.MAIN, "Spotlight", spec)
-            // Blink caret at native 530ms rate ONLY while visible (0 wakeups while hidden).
-            if st.visible {
-                sh.every("caret", std.time.millis(530), .BlinkCaret)
-            }
-            // Hover updates are now event-driven via WM_MOUSEMOVE/WM_MOUSELEAVE (0 timer wakeups!).
-            // Gentle 1s tray-menu poll (Alt+Space / Alt+Shift+V use instant WM_HOTKEY).
-            sh.every("tray_poll", std.time.millis(1000), .PollTray)
-        },
-        { _win, s, mut v => draw_spotlight(s, mut v) },
-        { mut s, move msg, mut cmds => update_spotlight(mut s, move msg, mut cmds, hwnd) },
-    ) {
-        if !init_done {
-            let h = r.window_handle(ui.app.MAIN)
-            if h != 0u64 {
-                hwnd = h
-                init_done = true
-                Chrome.set_dark_mode(hwnd, state.theme_mode == .Dark) catch {
-                    ChromeError { message, .. } => state.status = message
-                }
-                Chrome.set_backdrop(hwnd, .None) catch {
-                    ChromeError { message, .. } => state.status = message
-                }
-                Chrome.set_corners(hwnd, .Round) catch {
-                    ChromeError { message, .. } => state.status = message
-                }
-                Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H, 20u32) catch {
-                    LaunchError { message, .. } => state.status = message
-                }
-                Launcher.set_cursor_zones(hwnd, SPOTLIGHT_BAR_H, SPOTLIGHT_LIST_TOP, SPOTLIGHT_ROW_H, 0u32) catch {
-                    LaunchError { message, .. } => state.status = message
-                }
-                Launcher.set_visible(hwnd, true) catch {
-                    LaunchError { message, .. } => state.status = message
-                }
-                // Bind global Alt+Space directly onto Spotlight's HWND (0 polling, <1ms wakeup).
-                let bound = try {
-                    Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 1u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
-                    true
-                } catch {
-                    LaunchError { .. } => try {
-                        Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 5u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
-                        state.hotkey_label = "Alt+Shift+Space"
-                        true
-                    } catch {
-                        LaunchError { .. } => false
-                    }
-                }
-                if !bound {
-                    state.hotkey_label = "Tray"
-                }
-                // Bind Alt+Shift+V directly onto Spotlight's HWND for instant Clipboard History access.
-                Chrome.register_clip_hotkey(hwnd, HOTKEY_CLIP_ID, 0x56u32, 5u32) catch {
-                    ChromeError { message, .. } => state.status = message
-                }
-            }
-        }
-        if hwnd != 0u64 {
-            let clip_req = Chrome.take_clip_open_request() catch {
-                ChromeError { .. } => false
-            }
-            if clip_req {
-                let _ = r.send(mut state, ui.app.MAIN, .OpenClipboard { direct: true }) { mut s, move msg, mut cmds =>
-                    update_spotlight(mut s, move msg, mut cmds, hwnd)
-                }
-            }
-            let (is_vis, just_shown) = Launcher.take_visibility(hwnd) catch {
-                LaunchError { .. } => (state.visible, false)
-            }
-            let was_vis = state.visible
-            state.visible = is_vis
-            if just_shown || (is_vis && !was_vis) {
-                state.caret_on = true
-                state.last_hover_row = -1i32
-                sync_panel_geometry_and_cursors(mut state, hwnd)
-                let _ = r.send(mut state, ui.app.MAIN, .FocusQuery) { mut s, move msg, mut cmds =>
-                    update_spotlight(mut s, move msg, mut cmds, hwnd)
-                }
-            }
-            if state.visible && !state.results.is_empty() {
-                let hrow = Launcher.hovered_row() catch { LaunchError { .. } => state.last_hover_row }
-                if hrow != state.last_hover_row {
-                    state.last_hover_row = hrow
-                    if hrow >= 0i32 && hrow.to_u64() < state.results.len() {
-                        state.selected = hrow.to_u64()
-                    }
-                }
-            }
-            ensure_visible_icons(mut state, hwnd)
+pub fn configure_panel(mut state: SpotlightState, hwnd: u64) needs { Launcher, Chrome } {
+    Chrome.set_dark_mode(hwnd, state.theme_mode == .Dark) catch {
+        ChromeError { message, .. } => state.status = message
+    }
+    Chrome.set_backdrop(hwnd, .None) catch {
+        ChromeError { message, .. } => state.status = message
+    }
+    Chrome.set_corners(hwnd, .Round) catch {
+        ChromeError { message, .. } => state.status = message
+    }
+    Launcher.center_panel(hwnd, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H, 20u32) catch {
+        LaunchError { message, .. } => state.status = message
+    }
+    Launcher.set_cursor_zones(hwnd, SPOTLIGHT_BAR_H, SPOTLIGHT_LIST_TOP, SPOTLIGHT_ROW_H, 0u32) catch {
+        LaunchError { message, .. } => state.status = message
+    }
+    Launcher.set_visible(hwnd, true) catch {
+        LaunchError { message, .. } => state.status = message
+    }
+    // Bind global Alt+Space directly onto Spotlight's HWND (0 polling, <1ms wakeup).
+    let bound = try {
+        Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 1u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
+        true
+    } catch {
+        LaunchError { .. } => try {
+            Launcher.register_panel_hotkey(hwnd, HOTKEY_TOGGLE_ID, 0x20u32, 5u32, SPOTLIGHT_W.to_i32(), SPOTLIGHT_BAR_H)?
+            state.hotkey_label = "Alt+Shift+Space"
+            true
+        } catch {
+            LaunchError { .. } => false
         }
     }
-
-    if state.tray_enabled {
-        Tray.remove() catch {
-            TrayError { message, .. } => state.status = message
-        }
+    if !bound {
+        state.hotkey_label = "Tray"
     }
-    0u8
+    // Bind Alt+Shift+V directly onto Spotlight's HWND for instant Clipboard History access.
+    Chrome.register_clip_hotkey(hwnd, HOTKEY_CLIP_ID, 0x56u32, 5u32) catch {
+        ChromeError { message, .. } => state.status = message
+    }
 }

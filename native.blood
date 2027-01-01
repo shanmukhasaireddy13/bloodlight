@@ -1,0 +1,128 @@
+namespace bloodlight
+
+/// The native host owns the HWND, edit control and back buffer. Blood owns
+/// navigation, actions, layout, icon caching and result strings.
+pub extern service PanelSys {
+    @target(os = "windows", os = "linux", os = "macos")
+    fn open() -> u64 = "blood_winui_panel_open"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn next() -> i32 = "blood_winui_panel_next"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn read(mut bytes: [u8]) -> u64 = "blood_winui_panel_read"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn begin(query: [u8], lens: [u8], flags: u32, accent: u32) -> i32 = "blood_winui_panel_begin"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn icon(id: u32, pixels: [u8]) -> i32 = "blood_winui_panel_icon"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn row(top: i32, flags: u32, title: [u8], subtitle: [u8], glyph: [u8], icon_id: u32) -> i32 = "blood_winui_panel_row"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn present() -> i32 = "blood_winui_panel_present"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn focus() -> i32 = "blood_winui_panel_focus"
+    @target(os = "windows", os = "linux", os = "macos")
+    fn close() -> i32 = "blood_winui_panel_close"
+}
+
+priv fn native_glyph(item: SpotlightItem) -> str {
+    match item.kind {
+        .App => glyph_app_fallback()
+        .File => glyph_file_fallback()
+        .Calc => glyph_calc()
+        .Clip => glyph_clipboard()
+        .Web => glyph_web()
+        .Action => action_glyph(item.action_id)
+    }
+}
+
+priv fn native_icons(mut state: SpotlightState) needs { PanelSys, Launcher } {
+    cache_visible_icons(mut state) { id, pixels, _replace =>
+        PanelSys.icon(id.to_u32(), pixels) == 0i32
+    }
+}
+
+pub fn native_draw(s: SpotlightState) needs { PanelSys } {
+    let clip = s.mode == .Clipboard
+    let flags = if s.theme_mode == .Dark { 1u32 } else { 0u32 }
+    if clip { flags += 2u32 }
+    if clip && !s.clip_items.is_empty() { flags += 4u32 }
+    if !s.results.is_empty() { flags += 8u32 }
+    let lens = if clip { glyph_clipboard() } else { glyph_search() }
+    if PanelSys.begin(std.bytes.of_str(s.query), std.bytes.of_str(lens), flags, s.accent_rgb) != 0i32 { return }
+    let top = SPOTLIGHT_LIST_TOP
+    for i in 0..s.results.len() {
+        let item = s.results[i]
+        let calc = i == 0u64 && item.kind == .Calc
+        let style = if s.selected == i { 1u32 } else { 0u32 }
+        if calc { style += 2u32 }
+        let title = if calc { s.query.trim().clone() } else { item.title.clone() }
+        let sub = if calc { item.target.clone() } else { compact_subtitle(item) }
+        let glyph = native_glyph(item)
+        let id = 0u32
+        if item.kind == .App || item.kind == .File {
+            if s.icon_ids.lookup(item.target) is .Some(raw) { id = raw }
+        }
+        let _ = PanelSys.row(top, style, std.bytes.of_str(title), std.bytes.of_str(sub), std.bytes.of_str(glyph), id)
+        top += SPOTLIGHT_ROW_H + 2i32 + if calc { 16i32 } else { 0i32 }
+    }
+    let _ = PanelSys.present()
+}
+
+priv fn native_update(mut state: SpotlightState, move message: SpotlightMsg, hwnd: u64) -> bool needs { PanelSys, Launcher, Chrome, Tray } {
+    let cmds = PanelCommands {}
+    update_spotlight(mut state, move message, mut cmds, hwnd)
+    if cmds.pending is .Some(next) {
+        let follow = PanelCommands {}
+        update_spotlight(mut state, move next, mut follow, hwnd)
+        if follow.focus { let _ = PanelSys.focus() }
+        if follow.quit { return false }
+    }
+    if cmds.focus { let _ = PanelSys.focus() }
+    !cmds.quit
+}
+
+pub fn run_native_app() -> u8 needs { PanelSys, Launcher, Chrome, Tray } {
+    let state = SpotlightState.initial()
+    let hwnd = PanelSys.open()
+    if hwnd == 0u64 { return 1u8 }
+    defer { let _ = PanelSys.close() }
+    prepare_spotlight(mut state)
+    configure_panel(mut state, hwnd)
+    native_draw(state)
+    let _ = PanelSys.focus()
+    // One blocking message pump. The system edit control owns caret timing and IME.
+    let input = Vec.filled<u8>(98304u64, 0u8)
+    while true {
+        let event = PanelSys.next()
+        let msg: SpotlightMsg = match event {
+            1i32 => {
+                let n = PanelSys.read(mut input.items.slice_mut(0u64, input.len()))
+                let q = std.text.from_utf8(input.slice(0u64, n)) catch { Malformed { .. } => continue }
+                .SetQuery { query: move q }
+            }
+            2i32 => .MoveSelection { delta: -1i32 }
+            3i32 => .MoveSelection { delta: 1i32 }
+            4i32 => .RunSelected
+            5i32 => .EscapePressed
+            6i32 => .ClearClipboard
+            7i32 => .PollTray
+            8i32 => .PollHover
+            9i32 => .SyncVisible
+            10i32 => {
+                let requested = Chrome.take_clip_open_request() catch { ChromeError { .. } => false }
+                if requested { .OpenClipboard { direct: true } } else { .SyncVisible }
+            }
+            11i32 => .FocusQuery
+            _ => {
+                if event < 100i32 || event >= 108i32 { break }
+                .RunIndex { idx: (event - 100i32).to_u64() }
+            }
+        }
+        if !native_update(mut state, move msg, hwnd) { break }
+        if state.visible {
+            native_icons(mut state)
+            native_draw(state)
+        }
+    }
+    if state.tray_enabled { Tray.remove() catch { TrayError { message, .. } => state.status = message } }
+    0u8
+}

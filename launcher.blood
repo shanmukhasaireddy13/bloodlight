@@ -440,7 +440,7 @@ pub extern service LauncherSys {
 
 pub service Launcher {
     fn index_apps() -> Vec<AppEntry> fails { LaunchError }
-    fn search_files(query: str) -> Vec<AppEntry> fails { LaunchError }
+    fn search_files(query: str, mut buf: Vec<u8>) -> Vec<AppEntry> fails { LaunchError }
     fn open_target(target: str) fails { LaunchError }
     fn run_system_action(action_id: u32) fails { LaunchError }
     fn set_visible(hwnd: u64, visible: bool) fails { LaunchError }
@@ -465,19 +465,15 @@ priv fn launch_status(rc: i32, ctx: str) fails { LaunchError } {
 
 pub layer Launcher.Live: Launcher needs { LauncherSys } {
     fn index_apps() -> Vec<AppEntry> fails { LaunchError } {
-        let probe: Vec<u8> = []
-        let needed: u64 = 0u64
-        let rc = LauncherSys.apps_list(mut probe.items.slice_mut(0u64, 0u64), mut needed)
-        if rc == LAUNCH_ERR_UNSUPPORTED {
-            fail LaunchError { message: "App indexing requires Windows", unsupported: true }
+        let buf = Vec.filled<u8>(65536u64, 0u8)
+        let actual = 0u64
+        let rc = LauncherSys.apps_list(mut buf.items.slice_mut(0u64, buf.len()), mut actual)
+        if rc == LAUNCH_EMPTY && actual > buf.len() {
+            buf = Vec.filled<u8>(actual + 512u64, 0u8)
+            rc = LauncherSys.apps_list(mut buf.items.slice_mut(0u64, buf.len()), mut actual)
         }
-        if rc == LAUNCH_OK && needed == 0u64 { return [] }
-        let buf = Vec.filled<u8>(needed + 512u64, 0u8)
-        let actual: u64 = 0u64
-        let rc2 = LauncherSys.apps_list(mut buf.items.slice_mut(0u64, buf.len()), mut actual)
-        if rc2 != LAUNCH_OK && rc2 != LAUNCH_EMPTY {
-            fail LaunchError { message: "Failed to index Start Menu apps (code $rc2)" }
-        }
+        launch_status(rc, "Index Start Menu apps")?
+        if actual == 0u64 { return [] }
         let used = buf.slice(0u64, actual)
         let text = std.text.from_utf8(used) catch {
             Malformed { .. } => fail LaunchError { message: "Invalid UTF-8 in app index" }
@@ -485,23 +481,21 @@ pub layer Launcher.Live: Launcher needs { LauncherSys } {
         parse_tsv_pairs(text)
     }
 
-    fn search_files(query: str) -> Vec<AppEntry> fails { LaunchError } {
+    fn search_files(query: str, mut buf: Vec<u8>) -> Vec<AppEntry> fails { LaunchError } {
         let q = query.trim()
         if q.len() < 2u64 { return [] }
         let q_bytes = std.bytes.of_str(q)
-        let probe: Vec<u8> = []
-        let needed: u64 = 0u64
-        let rc = LauncherSys.files_list(q_bytes, mut probe.items.slice_mut(0u64, 0u64), mut needed)
-        if rc == LAUNCH_ERR_UNSUPPORTED {
-            fail LaunchError { message: "File search requires Windows", unsupported: true }
+        // One scan in the common case. A new snapshot can appear between
+        // calls, so retry with room for all 80 maximum-length UTF-8 rows.
+        if buf.is_empty() { buf = Vec.filled<u8>(16384u64, 0u8) }
+        let actual = 0u64
+        let rc = LauncherSys.files_list(q_bytes, mut buf.items.slice_mut(0u64, buf.len()), mut actual)
+        if rc == LAUNCH_EMPTY && actual > buf.len() {
+            buf = Vec.filled<u8>(80u64 * 2048u64, 0u8)
+            rc = LauncherSys.files_list(q_bytes, mut buf.items.slice_mut(0u64, buf.len()), mut actual)
         }
-        if rc == LAUNCH_OK && needed == 0u64 { return [] }
-        let buf = Vec.filled<u8>(needed + 512u64, 0u8)
-        let actual: u64 = 0u64
-        let rc2 = LauncherSys.files_list(q_bytes, mut buf.items.slice_mut(0u64, buf.len()), mut actual)
-        if rc2 != LAUNCH_OK && rc2 != LAUNCH_EMPTY {
-            fail LaunchError { message: "Failed to search user files (code $rc2)" }
-        }
+        launch_status(rc, "Search user files")?
+        if actual == 0u64 { return [] }
         let used = buf.slice(0u64, actual)
         let text = std.text.from_utf8(used) catch {
             Malformed { .. } => fail LaunchError { message: "Invalid UTF-8 in file list" }
@@ -606,7 +600,7 @@ pub layer Launcher.Memory: Launcher, LauncherCtrl {
         }
     }
 
-    fn search_files(_query: str) -> Vec<AppEntry> fails { LaunchError } {
+    fn search_files(_query: str, mut _buf: Vec<u8>) -> Vec<AppEntry> fails { LaunchError } {
         []
     }
 
@@ -651,4 +645,12 @@ pub layer Launcher.Memory: Launcher, LauncherCtrl {
 
     fn is_visible() -> bool { state.with_mutex { mut st => st.visible } }
     fn was_centered() -> bool { state.with_mutex { mut st => st.centered } }
+}
+@derive(Copy, Eq)
+pub enum Tone {
+    Neutral
+    Accent
+    Success
+    Warning
+    Danger
 }

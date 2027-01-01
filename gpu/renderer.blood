@@ -1,0 +1,302 @@
+namespace bloodlight
+
+pub fn SpotlightState.theme(s: SpotlightState) -> Theme {
+    Theme.for_mode(s.theme_mode).with_accent_rgb(s.accent_rgb)
+}
+
+pub fn ensure_visible_icons(mut s: SpotlightState, host: u64) needs { Launcher, ui.WindowHost } {
+    if host == 0u64 { return }
+    cache_visible_icons(mut s) { id, rgba, replace =>
+        if replace { let _ = ui.WindowHost.release_image(host, id) }
+        ui.WindowHost.image(host, id, rgba, 48u64, 48u64) != 0u64
+    }
+}
+
+priv fn divider(mut v: ui.View<SpotlightMsg>, t: Theme, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(t.divider))
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn draw_leading_icon(mut v: ui.View<SpotlightMsg>, t: Theme, s: SpotlightState, item: SpotlightItem, active: bool) {
+    let icon_color = if active { t.text_on_accent } else { t.text_secondary }
+    let g_st = v.style(
+        ui.Style {
+            color: .Some(icon_color)
+            font: font_icon(17.0)
+            ..ui.Style.plain()
+        }
+    )
+    match item.kind {
+        .App => {
+            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
+                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
+            } else {
+                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("g", glyph_app_fallback(), g_st)
+                }
+            }
+        }
+        .File => {
+            if s.icon_ids.lookup(item.target) is .Some(raw_id) {
+                v.image("ic", ui.Size.new(26.0, 26.0), ui.ImageId { raw: raw_id })
+            } else {
+                v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("g", glyph_file_fallback(), g_st)
+                }
+            }
+        }
+        .Calc => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_calc(), g_st)
+            }
+        }
+        .Action => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", action_glyph(item.action_id), g_st)
+            }
+        }
+        .Web => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_web(), g_st)
+            }
+        }
+        .Clip => {
+            v.row("icbox", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", glyph_clipboard(), g_st)
+            }
+        }
+    }
+}
+
+pub fn draw_spotlight(s: SpotlightState, mut v: ui.View<SpotlightMsg>) {
+    let t = s.theme()
+
+    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, ui.Mods {}, .ToggleVisible)
+    v.key(.Down, ui.Mods {}, .MoveSelection { delta: 1i32 })
+    v.key(.Up, ui.Mods {}, .MoveSelection { delta: -1i32 })
+    v.key(.Enter, ui.Mods {}, .RunSelected)
+    v.key(.Escape, ui.Mods {}, .EscapePressed)
+
+    let shell_st = v.style(
+        ui.Style {
+            bg: .Some(t.window_bg)
+            radius: 8.0
+            clip_children: true
+            ..ui.Style.plain()
+        }
+    )
+    let in_clip = s.mode == .Clipboard
+    let search_icon_st = v.style(
+        ui.Style {
+            color: .Some(if in_clip { t.accent } else { t.text_secondary })
+            font: font_icon(19.0)
+            ..ui.Style.plain()
+        }
+    )
+    let clear_btn_st = v.style(
+        ui.Style {
+            color: .Some(t.text_secondary)
+            font: font_caption()
+            pad: ui.Insets.xy(8.0, 4.0)
+            radius: 6.0
+            bg: .Some(t.text_primary.with_alpha(0.08))
+            ..ui.Style.plain()
+        }
+    )
+    let input_st = v.style(
+        ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(t.text_primary)
+            caret_ink: .Some(if s.caret_on { t.accent } else { ui.Color.clear() })
+            font: font_search()
+            pad: ui.Insets.xy(0.0, 4.0)
+            ..ui.Style.plain()
+        }
+    )
+    let row_sel_st = v.style(
+        ui.Style {
+            bg: .Some(t.row_active_top)
+            radius: 8.0
+            squircle: true
+            pad: ui.Insets.xy(12.0, 6.0)
+            ..ui.Style.plain()
+        }
+    )
+    let row_idle_st = v.style(
+        ui.Style {
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            ..ui.Style.plain()
+        }
+    )
+    let ttl_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_body_med()))
+    let ttl_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_body_med()))
+    let sub_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.76)).with_font(font_caption()))
+    let sub_idle_st = v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption()))
+    let calc_val_sel_st = v.style(ui.Style.plain().with_color(t.text_on_accent).with_font(font_calc_hero()))
+    let calc_val_idle_st = v.style(ui.Style.plain().with_color(t.text_primary).with_font(font_calc_hero()))
+    let ret_st = v.style(ui.Style.plain().with_color(t.text_on_accent.with_alpha(0.80)).with_font(font_caption()))
+
+    v.col("spotlight_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: shell_st }) { mut v =>
+        // Single pure macOS Spotlight search bar (60pt tall).
+        v.row("search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.row("lens", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("g", if in_clip { glyph_clipboard() } else { glyph_search() }, search_icon_st)
+            }
+            v.field(
+                "query",
+                if in_clip { "Search clipboard history…" } else { "Spotlight Search" },
+                s.query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: .Some(font_search()), style: input_st },
+                { move q => .SetQuery { query: move q } },
+            )
+            if in_clip && !s.clip_items.is_empty() {
+                v.row("clr_clip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: clear_btn_st }) { mut v =>
+                    v.text("lbl", "Clear", v.style(ui.Style.plain().with_color(t.text_secondary).with_font(font_caption())))
+                    v.on_click(.ClearClipboard)
+                }
+            }
+        }
+
+        // Results expand smoothly beneath the bar only when searching.
+        if !s.results.is_empty() {
+            divider(mut v, t, "d_top")
+            v.col("results", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+                for i in 0..s.results.len() {
+                    let item = s.results[i]
+                    let is_sel = i == s.selected
+                    if i == 0u64 && item.kind == .Calc {
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, justify: .SpaceBetween, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
+                            v.row("l", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                draw_leading_icon(mut v, t, s, item, is_sel)
+                                v.text("expr", s.query.trim(), if is_sel { sub_sel_st } else { sub_idle_st })
+                            }
+                            v.row("r", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                v.text("val", item.target.clone(), if is_sel { calc_val_sel_st } else { calc_val_idle_st })
+                                if is_sel { v.text("ret", "↵", ret_st) }
+                            }
+                            v.on_click(.RunIndex { idx: i })
+                        }
+                    } else {
+                        let sub = compact_subtitle(item)
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style: if is_sel { row_sel_st } else { row_idle_st } }) { mut v =>
+                            draw_leading_icon(mut v, t, s, item, is_sel)
+                            v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("ttl", item.title.clone(), if is_sel { ttl_sel_st } else { ttl_idle_st })
+                                if !sub.is_empty() {
+                                    v.text("sub", sub, if is_sel { sub_sel_st } else { sub_idle_st })
+                                }
+                            }
+                            if is_sel {
+                                v.text("ret", "↵", ret_st)
+                            }
+                            v.on_click(.RunIndex { idx: i })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn query_field_id() -> ui.Id {
+    ui.Id.root().child("spotlight_root").child("search_bar").child("query")
+}
+
+pub fn gpu_update(mut s: SpotlightState, move msg: SpotlightMsg, mut cmds: ui.Cmds<SpotlightMsg>, hwnd: u64) needs { Launcher, Chrome, Tray } {
+    let actions = PanelCommands {}
+    update_spotlight(mut s, move msg, mut actions, hwnd)
+    if actions.focus { cmds.focus(query_field_id()) }
+    if actions.quit { cmds.quit() }
+    if actions.pending is .Some(next) { cmds.send(move next) }
+}
+
+pub fn run_spotlight_app() -> u8 needs { ui.WindowHost, Launcher, Chrome, Tray } {
+    let state = SpotlightState.initial()
+    prepare_spotlight(mut state)
+    let r = ui.app.Runner.open<ui.app.Main, SpotlightMsg>()
+    defer r.close()
+    // Register native Windows 11 system icon font for crisp chrome glyphs.
+    r.font(ICON_FONT_SLOT, "Segoe Fluent Icons", 0u8)
+    // Ultra-low battery/CPU idle wait: Alt+Space wakes via WM_HOTKEY in <1ms with 0 timers.
+    r.set_idle_wait_ms(60_000u64)
+
+    let init_done = false
+    let hwnd: u64 = 0u64
+
+    while r.next(
+        mut state,
+        { st, mut sh =>
+            let kind = ui.app.WindowKind.FloatingPanel {
+                size: ui.Size.new(SPOTLIGHT_W, SPOTLIGHT_BAR_H.to_f32())
+                origin: .None
+                min: .None
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: true
+            }
+            let spec = ui.app.WindowSpec { kind, theme: .Dark }
+            sh.window_with(ui.app.MAIN, "Spotlight", spec)
+            // Blink caret at native 530ms rate ONLY while visible (0 wakeups while hidden).
+            if st.visible {
+                sh.every("caret", std.time.millis(530), .BlinkCaret)
+            }
+            // Hover updates are now event-driven via WM_MOUSEMOVE/WM_MOUSELEAVE (0 timer wakeups!).
+            // Gentle 1s tray-menu poll (Alt+Space / Alt+Shift+V use instant WM_HOTKEY).
+            sh.every("tray_poll", std.time.millis(1000), .PollTray)
+        },
+        { _win, s, mut v => draw_spotlight(s, mut v) },
+        { mut s, move msg, mut cmds => gpu_update(mut s, move msg, mut cmds, hwnd) },
+    ) {
+        if !init_done {
+            let h = r.window_handle(ui.app.MAIN)
+            if h != 0u64 {
+                hwnd = h
+                init_done = true
+                configure_panel(mut state, hwnd)
+            }
+        }
+        if hwnd != 0u64 {
+            let clip_req = Chrome.take_clip_open_request() catch {
+                ChromeError { .. } => false
+            }
+            if clip_req {
+                let _ = r.send(mut state, ui.app.MAIN, .OpenClipboard { direct: true }) { mut s, move msg, mut cmds =>
+                    gpu_update(mut s, move msg, mut cmds, hwnd)
+                }
+            }
+            let (is_vis, just_shown) = Launcher.take_visibility(hwnd) catch {
+                LaunchError { .. } => (state.visible, false)
+            }
+            let was_vis = state.visible
+            state.visible = is_vis
+            if just_shown || (is_vis && !was_vis) {
+                state.caret_on = true
+                state.last_hover_row = -1i32
+                sync_panel_geometry_and_cursors(mut state, hwnd)
+                let _ = r.send(mut state, ui.app.MAIN, .FocusQuery) { mut s, move msg, mut cmds =>
+                    gpu_update(mut s, move msg, mut cmds, hwnd)
+                }
+            }
+            if state.visible && !state.results.is_empty() {
+                let hrow = Launcher.hovered_row() catch { LaunchError { .. } => state.last_hover_row }
+                if hrow != state.last_hover_row {
+                    state.last_hover_row = hrow
+                    if hrow >= 0i32 && hrow.to_u64() < state.results.len() {
+                        state.selected = hrow.to_u64()
+                    }
+                }
+            }
+            ensure_visible_icons(mut state, hwnd)
+        }
+    }
+
+    if state.tray_enabled {
+        Tray.remove() catch {
+            TrayError { message, .. } => state.status = message
+        }
+    }
+    0u8
+}
+

@@ -59,6 +59,7 @@ typedef struct {
 } WinuiTrayState;
 
 static WinuiTrayState g_tray = {0};
+static bool g_shell_com;
 
 static void tray_push_event(uint32_t kind, uint32_t item_id) {
     uint32_t next = (g_tray.ev_head + 1u) % WINUI_EVENT_CAP;
@@ -493,7 +494,6 @@ static int32_t  g_hovered_row = -1;
 static bool     g_tracking_leave = false;
 static uint32_t g_panel_hk_id = 0u;
 static uint32_t g_clip_hk_id = 0u;
-static bool     g_clip_listener_added = false;
 static bool     g_clip_open_requested = false;
 static int32_t  g_panel_hk_w = 680;
 static int32_t  g_panel_hk_h = 60;
@@ -502,9 +502,12 @@ static bool     g_suppress_deactivate = false;
 static uint64_t g_last_show_ms = 0u;
 static HWND     g_prev_fg_hwnd = NULL;
 
-static void clip_capture_current(void);
+#define PANEL_HOVER_MESSAGE (WM_APP + 81)
+static bool panel_owns(HWND hwnd);
+static int panel_hit(HWND hwnd, POINT pt);
 
 static int32_t hovered_row_for_point(HWND hwnd, POINT pt) {
+    if (panel_owns(hwnd)) return panel_hit(hwnd, pt);
     if (!g_use_cursor_zones || g_zone_row_count == 0u) return -1;
     UINT dpi = GetDpiForWindow(hwnd);
     if (dpi < 96u) dpi = 96u;
@@ -527,6 +530,7 @@ static HCURSOR load_cursor_for_kind(uint32_t kind) {
 }
 
 static HCURSOR cursor_for_client_point(HWND hwnd, POINT pt) {
+    if (panel_hit(hwnd, pt) >= 0) return LoadCursorW(NULL, IDC_HAND);
     if (!g_use_cursor_zones) {
         return g_active_cursor ? g_active_cursor : LoadCursorW(NULL, IDC_ARROW);
     }
@@ -609,7 +613,7 @@ static void toggle_spotlight_window_direct(HWND hwnd) {
 static void update_hovered_row(HWND hwnd, int32_t next_row) {
     if (next_row != g_hovered_row) {
         g_hovered_row = next_row;
-        PostMessageW(hwnd, WM_NULL, 0, 0);
+        PostMessageW(hwnd, panel_owns(hwnd) ? PANEL_HOVER_MESSAGE : WM_NULL, 0, 0);
     }
 }
 
@@ -651,10 +655,6 @@ static LRESULT CALLBACK cursor_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
             hide_spotlight_window_direct(hwnd, false);
         }
     }
-    if (msg == WM_CLIPBOARDUPDATE) {
-        clip_capture_current();
-        return 0;
-    }
     if (msg == WM_HOTKEY && g_panel_hk_id != 0u && (uint32_t)wp == g_panel_hk_id) {
         toggle_spotlight_window_direct(hwnd);
         // Also forward a hotkey event to the Blood tray ring so visibility/focus sync instantly.
@@ -677,10 +677,6 @@ static LRESULT CALLBACK cursor_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
     }
     if (msg == WM_NCDESTROY && g_cursor_orig_proc) {
         WNDPROC orig = g_cursor_orig_proc;
-        if (g_clip_listener_added) {
-            (void)RemoveClipboardFormatListener(hwnd);
-            g_clip_listener_added = false;
-        }
         if (g_clip_hk_id != 0u) {
             (void)UnregisterHotKey(hwnd, (int)g_clip_hk_id);
             g_clip_hk_id = 0u;
@@ -700,20 +696,10 @@ static LRESULT CALLBACK cursor_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
 static void ensure_panel_subclass(HWND hwnd) {
     if (!hwnd || g_cursor_hwnd == hwnd) return;
     if (g_cursor_hwnd && g_cursor_orig_proc && IsWindow(g_cursor_hwnd)) {
-        if (g_clip_listener_added) {
-            (void)RemoveClipboardFormatListener(g_cursor_hwnd);
-            g_clip_listener_added = false;
-        }
         SetWindowLongPtrW(g_cursor_hwnd, GWLP_WNDPROC, (LONG_PTR)g_cursor_orig_proc);
     }
     g_cursor_orig_proc = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)cursor_subclass_proc);
     g_cursor_hwnd = g_cursor_orig_proc ? hwnd : NULL;
-    if (g_cursor_hwnd && !g_clip_listener_added) {
-        if (AddClipboardFormatListener(g_cursor_hwnd)) {
-            g_clip_listener_added = true;
-            clip_capture_current();
-        }
-    }
 }
 
 int32_t blood_winui_chrome_set_cursor(uint64_t raw_hwnd, uint32_t cursor_kind) {
@@ -785,146 +771,35 @@ int32_t blood_winui_chrome_accent_rgb(uint32_t *out_rgb) {
     return WINUI_OK;
 }
 
-// Zero-polling macOS-style clipboard history ring (up to 50 entries, 16 KB UTF-8 max each).
-#define CLIP_HIST_CAP 50u
-#define CLIP_ENTRY_MAX_BYTES 16384u
-#define CLIP_PREVIEW_MAX_BYTES 140u
-
-typedef struct {
-    uint32_t id;
-    char    *text;
-    size_t   len;
-    size_t   chars;
-    uint64_t ts_ms;
-} ClipHistItem;
-
-static ClipHistItem g_clip_hist[CLIP_HIST_CAP];
-static uint32_t     g_clip_hist_count = 0u;
-static uint32_t     g_clip_next_id = 1u;
-static bool         g_ignore_next_clipboard = false;
-
-static size_t utf8_char_count(const char *s, size_t n) {
-    size_t c = 0u;
-    for (size_t i = 0u; i < n; i++) {
-        if (((unsigned char)s[i] & 0xC0u) != 0x80u) c++;
-    }
-    return c;
-}
-
-static bool is_only_ws(const char *s, size_t n) {
-    for (size_t i = 0u; i < n; i++) {
-        unsigned char b = (unsigned char)s[i];
-        if (b != ' ' && b != '\t' && b != '\n' && b != '\r') return false;
-    }
-    return true;
-}
-
-static void clip_hist_push_utf8(const char *utf8, size_t len) {
-    if (!utf8 || len == 0u) return;
-    if (len > CLIP_ENTRY_MAX_BYTES) len = CLIP_ENTRY_MAX_BYTES;
-    while (len > 0u && ((unsigned char)utf8[len - 1u] & 0xC0u) == 0x80u) len--;
-    if (len == 0u || is_only_ws(utf8, len)) return;
-
-    uint64_t now = GetTickCount64();
-    // Deduplicate & promote existing entry to index 0 (newest first).
-    for (uint32_t i = 0u; i < g_clip_hist_count; i++) {
-        if (g_clip_hist[i].len == len && memcmp(g_clip_hist[i].text, utf8, len) == 0) {
-            ClipHistItem hit = g_clip_hist[i];
-            hit.ts_ms = now;
-            for (uint32_t j = i; j > 0u; j--) g_clip_hist[j] = g_clip_hist[j - 1u];
-            g_clip_hist[0] = hit;
-            return;
-        }
-    }
-
-    char *copy = (char *)malloc(len + 1u);
-    if (!copy) return;
-    memcpy(copy, utf8, len);
-    copy[len] = '\0';
-
-    if (g_clip_hist_count == CLIP_HIST_CAP) {
-        free(g_clip_hist[CLIP_HIST_CAP - 1u].text);
-        g_clip_hist_count--;
-    }
-    for (uint32_t j = g_clip_hist_count; j > 0u; j--) {
-        g_clip_hist[j] = g_clip_hist[j - 1u];
-    }
-    g_clip_hist[0].id = g_clip_next_id++;
-    g_clip_hist[0].text = copy;
-    g_clip_hist[0].len = len;
-    g_clip_hist[0].chars = utf8_char_count(copy, len);
-    g_clip_hist[0].ts_ms = now;
-    g_clip_hist_count++;
-}
-
 static bool open_clipboard_retry(void) {
     for (int i = 0; i < 4; i++) {
-        if (OpenClipboard(NULL)) return true;
+        if (OpenClipboard(g_cursor_hwnd)) return true;
         Sleep(2u);
     }
     return false;
 }
 
-static void clip_capture_current(void) {
-    if (g_ignore_next_clipboard) {
-        g_ignore_next_clipboard = false;
-        return;
-    }
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
-    if (!open_clipboard_retry()) return;
-    HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (!h) {
-        CloseClipboard();
-        return;
-    }
-    const wchar_t *w = (const wchar_t *)GlobalLock(h);
-    if (!w) {
-        CloseClipboard();
-        return;
-    }
-    size_t wlen = wcsnlen(w, CLIP_ENTRY_MAX_BYTES);
-    if (wlen > 0u) {
-        int ulen = WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, NULL, 0, NULL, NULL);
-        if (ulen > 0) {
-            char *buf = (char *)malloc((size_t)ulen + 1u);
-            if (buf) {
-                WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, buf, ulen, NULL, NULL);
-                buf[ulen] = '\0';
-                clip_hist_push_utf8(buf, (size_t)ulen);
-                free(buf);
-            }
-        }
-    }
-    GlobalUnlock(h);
-    CloseClipboard();
-}
-
-static int32_t write_clipboard_utf8_internal(const uint8_t *utf8, size_t len, bool track_history) {
+int32_t blood_winui_clipboard_set_text(const uint8_t *utf8, size_t len) {
     if (!open_clipboard_retry()) return WINUI_ERR_FAILED;
-    g_ignore_next_clipboard = true;
     EmptyClipboard();
     if (!utf8 || len == 0u) {
         CloseClipboard();
-        g_ignore_next_clipboard = false;
         return WINUI_OK;
     }
     int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, NULL, 0);
     if (wlen <= 0) {
         CloseClipboard();
-        g_ignore_next_clipboard = false;
         return WINUI_ERR_INVALID_ARG;
     }
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wlen + 1u) * sizeof(wchar_t));
     if (!mem) {
         CloseClipboard();
-        g_ignore_next_clipboard = false;
         return WINUI_ERR_FAILED;
     }
     wchar_t *dst = (wchar_t *)GlobalLock(mem);
     if (!dst) {
         GlobalFree(mem);
         CloseClipboard();
-        g_ignore_next_clipboard = false;
         return WINUI_ERR_FAILED;
     }
     MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, dst, wlen);
@@ -933,66 +808,13 @@ static int32_t write_clipboard_utf8_internal(const uint8_t *utf8, size_t len, bo
     if (!SetClipboardData(CF_UNICODETEXT, mem)) {
         GlobalFree(mem);
         CloseClipboard();
-        g_ignore_next_clipboard = false;
         return WINUI_ERR_FAILED;
     }
     CloseClipboard();
-    if (track_history) clip_hist_push_utf8((const char *)utf8, len);
     return WINUI_OK;
 }
 
-int32_t blood_winui_clipboard_set_text(const uint8_t *utf8, size_t len) {
-    return write_clipboard_utf8_internal(utf8, len, true);
-}
-
-int32_t blood_winui_clipboard_history_list(uint8_t *out_buf, size_t out_cap, uint64_t *out_len) {
-    if (!out_len) return WINUI_ERR_INVALID_ARG;
-    uint64_t now = GetTickCount64();
-    size_t need = 0u;
-    for (uint32_t i = 0u; i < g_clip_hist_count; i++) {
-        need += 48u + (g_clip_hist[i].len < CLIP_PREVIEW_MAX_BYTES ? g_clip_hist[i].len : CLIP_PREVIEW_MAX_BYTES) + 4u;
-    }
-    char *tmp = need > 0u ? (char *)malloc(need + 1u) : NULL;
-    size_t pos = 0u;
-    if (tmp) {
-        for (uint32_t i = 0u; i < g_clip_hist_count; i++) {
-            const ClipHistItem *it = &g_clip_hist[i];
-            uint64_t age_s = now >= it->ts_ms ? (now - it->ts_ms) / 1000u : 0u;
-            char hdr[64];
-            int hn = snprintf(hdr, sizeof(hdr), "%u\t%zu\t%llu\t",
-                              it->id, it->chars, (unsigned long long)age_s);
-            if (hn <= 0) continue;
-            memcpy(tmp + pos, hdr, (size_t)hn);
-            pos += (size_t)hn;
-
-            size_t plen = it->len < CLIP_PREVIEW_MAX_BYTES ? it->len : CLIP_PREVIEW_MAX_BYTES;
-            while (plen > 0u && ((unsigned char)it->text[plen - 1u] & 0xC0u) == 0x80u) plen--;
-            bool prev_sp = false;
-            for (size_t k = 0u; k < plen; k++) {
-                char c = it->text[k];
-                if (c == '\r' || c == '\n' || c == '\t') {
-                    if (!prev_sp) { tmp[pos++] = ' '; prev_sp = true; }
-                } else {
-                    tmp[pos++] = c;
-                    prev_sp = (c == ' ');
-                }
-            }
-            tmp[pos++] = '\n';
-        }
-    }
-    *out_len = (uint64_t)pos;
-    if (pos == 0u) {
-        free(tmp);
-        return WINUI_OK;
-    }
-    if (!out_buf || out_cap < pos) {
-        free(tmp);
-        return WINUI_EMPTY;
-    }
-    memcpy(out_buf, tmp, pos);
-    free(tmp);
-    return WINUI_OK;
-}
+#include "clipboard_history.inc"
 
 static void send_ctrl_v_paste(void) {
     INPUT in[4];
@@ -1005,37 +827,22 @@ static void send_ctrl_v_paste(void) {
 }
 
 int32_t blood_winui_clipboard_history_use(uint32_t id, uint32_t do_paste) {
-    int32_t found = -1;
-    for (uint32_t i = 0u; i < g_clip_hist_count; i++) {
-        if (g_clip_hist[i].id == id) { found = (int32_t)i; break; }
+    HistoryRequest req={0};
+    for (size_t i=0; i<HISTORY_LIMIT; ++i) {
+        if (history_keys[i].token==id) { req.restore=history_keys[i].key; break; }
     }
-    if (found < 0) return WINUI_ERR_NOT_FOUND;
-
-    ClipHistItem hit = g_clip_hist[found];
-    hit.ts_ms = GetTickCount64();
-    for (int32_t j = found; j > 0; j--) g_clip_hist[j] = g_clip_hist[j - 1];
-    g_clip_hist[0] = hit;
-
-    int32_t rc = write_clipboard_utf8_internal((const uint8_t *)hit.text, hit.len, false);
-    if (rc != WINUI_OK) return rc;
-
+    if (!req.restore) return WINUI_ERR_NOT_FOUND;
+    int32_t rc=history_run(&req);
+    if (rc!=WINUI_OK) return rc;
+    history_forget();
     HWND prev = g_prev_fg_hwnd;
     if (g_cursor_hwnd && IsWindowVisible(g_cursor_hwnd)) {
         hide_spotlight_window_direct(g_cursor_hwnd, true);
     }
     if (do_paste && prev && IsWindow(prev)) {
         Sleep(55u);
-        send_ctrl_v_paste();
+        if (GetForegroundWindow()==prev) send_ctrl_v_paste();
     }
-    return WINUI_OK;
-}
-
-int32_t blood_winui_clipboard_history_clear(void) {
-    for (uint32_t i = 0u; i < g_clip_hist_count; i++) {
-        free(g_clip_hist[i].text);
-        g_clip_hist[i].text = NULL;
-    }
-    g_clip_hist_count = 0u;
     return WINUI_OK;
 }
 
@@ -1376,6 +1183,7 @@ static void fidx_add_entry(FidxSnapshot *s, uint32_t dir_id, const wchar_t *name
     if (nlen > 65535u) nlen = 65535u;
     if (s->items_len >= s->items_cap) {
         size_t ncap = s->items_cap ? s->items_cap * 2u : 4096u;
+        if (ncap > WINUI_MAX_INDEXED_FILES) ncap = WINUI_MAX_INDEXED_FILES;
         IndexedFile *na = (IndexedFile *)realloc(s->items, ncap * sizeof(IndexedFile));
         if (!na) return;
         s->items = na;
@@ -1431,6 +1239,7 @@ static bool bfs_push(BfsDir **q, size_t *qtail, size_t *qcap, const wchar_t *pat
     if (*qtail >= WINUI_MAX_BFS_QUEUE || dir_id == UINT32_MAX) return false;
     if (*qtail >= *qcap) {
         size_t ncap = (*qcap == 0u) ? 2048u : (*qcap * 2u);
+        if (ncap > WINUI_MAX_BFS_QUEUE) ncap = WINUI_MAX_BFS_QUEUE;
         BfsDir *nq = (BfsDir *)realloc(*q, ncap * sizeof(BfsDir));
         if (!nq) return false;
         *q = nq;
@@ -1445,6 +1254,16 @@ static bool bfs_push(BfsDir **q, size_t *qtail, size_t *qcap, const wchar_t *pat
     (*q)[*qtail].depth = depth;
     (*qtail)++;
     return true;
+}
+
+// Shrink only once, off the search thread. Keep the original allocation on failure.
+static void compact_arena(StrArena *arena) {
+    if (!arena->len || arena->cap - arena->len < 65536u) return;
+    char *data = (char *)realloc(arena->data, arena->len);
+    if (data) {
+        arena->data = data;
+        arena->cap = arena->len;
+    }
 }
 
 static DWORD WINAPI fidx_worker_thread(LPVOID lp) {
@@ -1544,14 +1363,18 @@ static DWORD WINAPI fidx_worker_thread(LPVOID lp) {
                 FindClose(h);
             }
         }
+        free(cur.path);
         if (published_shallow && (tmp.items_len - last_publish) >= 35000u) {
             fidx_publish_clone(&tmp);
             last_publish = tmp.items_len;
         }
     }
 
-    for (size_t i = 0; i < qtail; i++) free(q[i].path);
+    for (size_t i = qhead; i < qtail; i++) free(q[i].path);
     free(q);
+
+    compact_arena(&tmp.dir_arena);
+    compact_arena(&tmp.name_arena);
 
     // Zero-copy swap final compact snapshot directly into global index!
     EnterCriticalSection(&g_fidx_cs);
@@ -1711,33 +1534,31 @@ int32_t blood_winui_files_list(const uint8_t *query_utf8, size_t query_len,
         top[j] = key;
     }
 
-    StrBuf sb = {0};
-    for (size_t i = 0u; i < ntop; i++) {
+    // Serialize directly into caller storage. Keep counting on overflow so the
+    // caller can retry without ever consuming a partial row.
+    size_t used = 0;
+    for (size_t i = 0; i < ntop; i++) {
         const IndexedFile *f = &g_fidx.items[top[i].idx];
         const IndexedDir *d = &g_fidx.dirs[f->dir_id];
-        const char *dp = g_fidx.dir_arena.data + d->path_off;
         const char *nm = g_fidx.name_arena.data + f->name_off;
-        (void)strbuf_append(&sb, nm, f->name_len);
-        (void)strbuf_append(&sb, "\t", 1u);
-        (void)strbuf_append(&sb, dp, d->path_len);
-        (void)strbuf_append(&sb, "\\", 1u);
-        (void)strbuf_append(&sb, nm, f->name_len);
-        (void)strbuf_append(&sb, "\n", 1u);
+        size_t row = 2u * f->name_len + d->path_len + 3u;
+        if (out_buf && used + row <= out_cap) {
+            uint8_t *p = out_buf + used;
+            memcpy(p, nm, f->name_len);
+            p += f->name_len;
+            *p++ = '\t';
+            memcpy(p, g_fidx.dir_arena.data + d->path_off, d->path_len);
+            p += d->path_len;
+            *p++ = '\\';
+            memcpy(p, nm, f->name_len);
+            p[f->name_len] = '\n';
+        }
+        used += row;
     }
     LeaveCriticalSection(&g_fidx_cs);
     free(qlow);
-
-    *out_len = (uint64_t)sb.len;
-    if (sb.len == 0u) {
-        free(sb.data);
-        return WINUI_OK;
-    }
-    if (!out_buf || out_cap < sb.len) {
-        free(sb.data);
-        return WINUI_EMPTY;
-    }
-    memcpy(out_buf, sb.data, sb.len);
-    free(sb.data);
+    *out_len = used;
+    if (used && (!out_buf || used > out_cap)) return WINUI_EMPTY;
     return WINUI_OK;
 }
 
@@ -1902,7 +1723,8 @@ int32_t blood_winui_extract_icon_rgba(const uint8_t *path_utf8, size_t path_len,
     wchar_t wpath[1024];
     if (utf8_to_wide_buf(path_utf8, path_len, wpath, 1024u) == 0u) return WINUI_ERR_INVALID_ARG;
 
-    (void)CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    // All icon requests run on the UI thread. Balance the apartment at shutdown.
+    if (!g_shell_com) g_shell_com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
 
     HBITMAP hbmp = NULL;
     IShellItemImageFactory *factory = NULL;
@@ -2014,3 +1836,5 @@ int32_t blood_winui_system_action(uint32_t action_id) {
             return WINUI_ERR_INVALID_ARG;
     }
 }
+
+#include "native_panel.inc"

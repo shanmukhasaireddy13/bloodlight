@@ -1,4 +1,4 @@
-﻿/// Unit and headless render tests for Spotlight for Windows.
+/// Unit and headless render tests for Spotlight for Windows.
 namespace bloodlight
 
 test "calc evaluates arithmetic, parens, powers, sqrt, and percentage" {
@@ -57,7 +57,7 @@ test "spotlight search ranks calc first, matches apps, and supports web prefixes
 test "spotlight state flow runs calc copy, app launch, and escape hide" {
     provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
         let s = SpotlightState.initial()
-        let cmds = ui.Cmds.new<SpotlightMsg>()
+        let cmds = PanelCommands {}
 
         update_spotlight(mut s, .SetQuery { query: "2^8" }, mut cmds, 0u64)
         assert s.results[0].kind == .Calc
@@ -81,20 +81,7 @@ test "spotlight state flow runs calc copy, app launch, and escape hide" {
     }
 }
 
-test "headless spotlight renders empty, calculator, and web states cleanly" {
-    let scene = ui.Scene.new<SpotlightMsg>(680.0, 440.0)
-    let sh = ui.FakeShell {}
-    let s = SpotlightState.initial()
-    let queries = ["", "25 * 40", "vsc", "gh blood"]
-    let frames: u64 = 0u64
-    for q in queries {
-        s.query = q.clone()
-        s.results = build_spotlight_results(s.query, s.apps, [], 9u64)
-        scene.invalidate()
-        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_spotlight)
-        frames += 1u64
-    }
-    assert frames == 4u64
+test "panel expands when results are present" {
     let empty_s = SpotlightState.initial()
     assert spotlight_target_height(empty_s) == 60i32
     empty_s.results = build_spotlight_results("chrome", empty_s.apps, [], 8u64)
@@ -150,7 +137,7 @@ test "url_encode_query escapes spaces and reserved characters" {
 test "update_spotlight covers double Escape, wrap navigation, and FocusQuery" {
     provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
         let s = SpotlightState.initial()
-        let cmds = ui.Cmds.new<SpotlightMsg>()
+        let cmds = PanelCommands {}
 
         update_spotlight(mut s, .SetQuery { query: "ch" }, mut cmds, 0u64)
         let n = s.results.len()
@@ -200,7 +187,7 @@ test "clipboard history picker parses, filters, promotes, clears, and handles Es
         Chrome.copy_text("third beta")?
 
         let s = SpotlightState.initial()
-        let cmds = ui.Cmds.new<SpotlightMsg>()
+        let cmds = PanelCommands {}
 
         // Open from search (direct = false): newest first.
         update_spotlight(mut s, .OpenClipboard { direct: false }, mut cmds, 0u64)
@@ -237,5 +224,69 @@ test "clipboard history picker parses, filters, promotes, clears, and handles Es
         update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
         assert s.visible
         assert s.mode == .Search
+    }
+}
+
+test "icon slots share exact pixels and replace the least recently used image" {
+    let slots: Vec<IconSlot> = []
+    let first: Vec<u8> = [1u8, 2u8]
+    let different: Vec<u8> = [1u8, 3u8]
+    assert icon_slot(slots, first) == 0u64
+    slots.push(IconSlot { pixels: first.clone(), touched: 99u64 })
+    assert icon_slot(slots, first) == 0u64
+    assert icon_slot(slots, different) == 1u64
+    for i in 1u64..128u64 {
+        slots.push(IconSlot { pixels: [i.to_u8()], touched: i })
+    }
+    assert icon_slot(slots, different) == 1u64
+    slots[1].touched = 128u64
+    assert icon_slot(slots, different) == 2u64
+    assert icon_slot(slots, first) == 0u64
+}
+
+test "panel commands deliver focus, tray actions and exit" {
+    provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
+        let s = SpotlightState.initial()
+        s.tray_enabled = true
+        let cmds = PanelCommands {}
+        update_spotlight(mut s, .FocusQuery, mut cmds, 0u64)
+        assert cmds.focus
+        TrayCtrl.push_event(.MenuItem { id: 3u32 })
+        update_spotlight(mut s, .PollTray, mut cmds, 0u64)
+        assert cmds.pending is .Some(.ToggleTheme)
+        let exit = PanelCommands {}
+        TrayCtrl.push_event(.MenuItem { id: 9u32 })
+        update_spotlight(mut s, .PollTray, mut exit, 0u64)
+        assert exit.quit
+    }
+}
+
+test "clipboard scrolls beyond eight rows, wraps, resets search and forgets closed previews" {
+    provide { Launcher.Memory, Chrome.Memory, Tray.Memory } {
+        let s = SpotlightState.initial()
+        let cmds = PanelCommands {}
+        for i in 0u64..12u64 { Chrome.copy_text("snippet $i")? }
+        update_spotlight(mut s, .OpenClipboard { direct: true }, mut cmds, 0u64)
+        assert s.results.len() == 8u64
+        assert s.clip_count == 12u64
+        update_spotlight(mut s, .MoveSelection { delta: -1i32 }, mut cmds, 0u64)
+        assert s.results[s.selected].title == "snippet 0"
+        update_spotlight(mut s, .MoveSelection { delta: 1i32 }, mut cmds, 0u64)
+        assert s.results[s.selected].title == "snippet 11"
+        for _i in 0u64..9u64 {
+            update_spotlight(mut s, .MoveSelection { delta: 1i32 }, mut cmds, 0u64)
+        }
+        assert s.results[s.selected].title == "snippet 2"
+        update_spotlight(mut s, .SetQuery { query: "snippet 10" }, mut cmds, 0u64)
+        assert s.results.len() == 1u64
+        assert s.results[0].title == "snippet 10"
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert s.results[0].title == "snippet 11"
+        update_spotlight(mut s, .EscapePressed, mut cmds, 0u64)
+        assert s.clip_items.is_empty()
+        assert s.results.is_empty()
+        Chrome.copy_text("new after closing")?
+        update_spotlight(mut s, .OpenClipboard { direct: true }, mut cmds, 0u64)
+        assert s.results[0].title == "new after closing"
     }
 }
